@@ -199,7 +199,7 @@
         lastV = v;
         lastSignature = ""; // 视频切换，强制下一轮重新推送
       }
-    } catch (e) {}
+    } catch (e) { console.warn("[dualsub] route check failed", e); }
   }
 
   // 1.5 秒轮询。manifest 就绪时刻直接决定首字幕时刻：轮询 3s 时实测

@@ -3820,6 +3820,18 @@
     var sendReasoningEffort = !!(re && re !== "default" && re !== "none") && !REASONING_EFFORT_UNSUPPORTED[reKey];
     if (sendReasoningEffort) body.reasoning_effort = String(re);
     var timeoutMs = typeof opts.timeoutMs === "number" ? opts.timeoutMs : TRANSLATE_TIMEOUT_MS;
+    // 一次逻辑请求 = 首次尝试 + reasoning_effort 兼容性重试 + 响应解码，共用同一个
+    // 绝对截止时间：慢 400 之后的重试不得重置计时，过期后也不得再发起新请求。
+    // deadlineAt 由最外层调用算一次（now + timeoutMs），重试通过 _deadlineAt 透传。
+    var deadlineAt = 0;
+    if (timeoutMs > 0) {
+      deadlineAt = Number(opts._deadlineAt);
+      if (!Number.isFinite(deadlineAt) || deadlineAt <= 0) deadlineAt = Date.now() + timeoutMs;
+    }
+    // 截止已过（如上一次尝试的响应解码耗尽了整个预算）就不再发起新请求。
+    if (deadlineAt > 0 && Date.now() >= deadlineAt) {
+      throw new Error("translate timeout (" + timeoutMs + "ms)");
+    }
     var fetchOpts = {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + (opts.apiKey || "") },
@@ -3829,7 +3841,7 @@
     var timeoutTriggered = false;
     var externalSignal = opts.signal || null;
     var externalAbortHandler = null;
-    if (timeoutMs > 0 && typeof AbortController !== "undefined") {
+    if (deadlineAt > 0 && typeof AbortController !== "undefined") {
       var ac = new AbortController();
       fetchOpts.signal = ac.signal;
       if (externalSignal) {
@@ -3837,10 +3849,11 @@
         if (externalSignal.aborted) externalAbortHandler();
         else if (typeof externalSignal.addEventListener === "function") externalSignal.addEventListener("abort", externalAbortHandler, { once: true });
       }
+      // 本次尝试只允许用掉逻辑截止时间的剩余部分，重试不得重置计时。
       timer = setTimeout(function () {
         timeoutTriggered = true;
         try { ac.abort(); } catch (_) {}
-      }, timeoutMs);
+      }, Math.max(0, deadlineAt - Date.now()));
     } else if (externalSignal) {
       fetchOpts.signal = externalSignal;
     }
@@ -3873,6 +3886,10 @@
           throw malformedApiResponseError(resp, contentType);
         }
       }
+      // 解码（text()/json()）同样受逻辑截止时间约束：即便解码不理会 abort 信号、
+      // 拖过了截止才交出响应体，也必须按超时处理——迟到结果既不能当成功返回，
+      // 更不能拿去触发兼容性重试（过期后不得发起新请求）。
+      if (deadlineAt > 0 && Date.now() >= deadlineAt) throw new Error("translate timeout (" + timeoutMs + "ms)");
       if (!resp.ok) {
         var apiMessage = data && data.error && (data.error.message || data.error.code) || "";
         // 兼容性降级：不认识 reasoning_effort 的模型会 400/422 直接拒掉整个请求，
@@ -3885,6 +3902,8 @@
           var retryOpts = {};
           for (var k in opts) { if (Object.prototype.hasOwnProperty.call(opts, k)) retryOpts[k] = opts[k]; }
           retryOpts.reasoningEffort = "";
+          // 重试沿用同一个逻辑截止时间，不得重置超时预算。
+          if (deadlineAt > 0) retryOpts._deadlineAt = deadlineAt;
           return await chatCompletion(retryOpts);
         }
         var httpErr = new Error("translate HTTP " + resp.status + (apiMessage ? " " + String(apiMessage).slice(0, 200) : ""));

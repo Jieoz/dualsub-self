@@ -113,7 +113,7 @@
     lastPrefetchMs: -1e9, // 上次 prefetch 的播放位置（节流）
     seeking: false, // 进度条拖动中（防抖期间不渲染/不预取目标外位置）
     waitPausedByUs: false,
-    waitPausedAt: null,
+    waitPausedAt: null, // 等待起点，与是否由扩展暂停（waitPausedByUs）独立
     waitTimer: null,
     firstClipReady: false,
     waitPauseGuard: null, // 首块等待期的 play 事件守卫（顶掉 YouTube 自动续播）
@@ -864,7 +864,7 @@
     if (config.waitForFirstTranslation) {
       state.firstClipReady = false;
       state.waitPausedByUs = false;
-      // 硬上限计时一并重置：deadline 的 cap 是「本代等待不超过 30s」，不是「从上次
+      // 硬上限计时一并重置：deadline 的 cap 是「本代等待不超过 120s」，不是「从上次
       // 暂停起算」——换代后沿用旧时间戳会让 cap 立即判超（clip0State=undefined 时
       // 直接放行，守卫撤掉，视频带着「翻译中」跑十几秒，实测 4 代连续换代的场景）。
       state.waitPausedAt = config.waitForFirstTranslation ? Date.now() : null;
@@ -926,7 +926,6 @@
     }
     if (state.waitPausedByUs) {
       state.waitPausedByUs = false;
-    state.waitPausedAt = null;
       var v = videoEl();
       if (v && v.paused) { var p = v.play(); if (p && p.catch) p.catch(function () {}); }
     }
@@ -956,13 +955,16 @@
    * （守卫挂上后 2-4s 内 ct 继续走）。轮询每次都重新 videoEl()，元素替换也罩得住。
    * 只在 waitForFirstTranslation 开启且首块未就绪时有意义；重复启动幂等。
    */
-    function installWaitPauseGuard() {
+  function installWaitPauseGuard() {
     if (state.waitPauseHoldTimer) return;
     state.waitPauseHoldTimer = setInterval(function () {
       if (state.firstClipReady) { removeWaitPauseGuard(); return; }
       var el = videoEl();
       if (el && !el.paused) {
-        try { el.pause(); } catch (e) {}
+        try {
+          el.pause();
+          if (el.paused) state.waitPausedByUs = true;
+        } catch (e) { console.warn("[dualsub] wait guard pause failed", e); }
         // 续播被顶掉的这几百毫秒里 renderer 可能被 native 层改写，重铺等待占位
         setRendererText((state.renderUnits[0] && state.renderUnits[0].originalText) || "", "", true, false);
       }
@@ -990,7 +992,7 @@
       // 已由下方 deadEnd 精确放行；活重试场景下放行视频只会让用户看「翻译中」跑，
       // 比停在当前帧更差——waitForFirstTranslation 的产品语义就是等到能播为止。
       // cap 从 30s 提到 120s，正常慢块（实测最慢 23.6s）与慢重试（~35s）都不触发。
-      if (state.waitPausedAt && Date.now() - state.waitPausedAt > FIRST_WAIT_HARD_CAP_MS * 4) {
+      if (state.waitPausedAt != null && Date.now() - state.waitPausedAt > FIRST_WAIT_HARD_CAP_MS * 4) {
         releaseWaitPause({ retrying: true });
         return;
       }
@@ -1023,6 +1025,9 @@
     if (!config.waitForFirstTranslation) { return; }
     if (state.firstClipReady) { return; }
     if (clipIdx !== 0) { return; }
+    // 等待从进入本代开始计时，不依赖视频当前是否暂停。重试/守卫接管不得续期。
+    if (state.waitPausedAt == null) state.waitPausedAt = Date.now();
+    if (state.waitTimer == null) scheduleWaitDeadline();
     // 守卫无条件先挂上：不管视频此刻是播是停。实测冷启动时 clip0 开始翻译的瞬间视频
     // 恰好是暂停态（YouTube 播放器自己的就绪暂停），旧代码在这里直接 return，守卫没挂，
     // 随后 YouTube 自动续播就逃逸了——视频继续播 11-17s 的「翻译中」。守卫的生命周期
@@ -1032,12 +1037,9 @@
     if (!v || v.paused) { return; }
     try {
       v.pause();
-      state.waitPausedByUs = true;
-      state.waitPausedAt = Date.now();
+      if (v.paused) state.waitPausedByUs = true;
       setRendererText((state.renderUnits[0] && state.renderUnits[0].originalText) || "", "", true, false);
-      clearWaitTimer();
-      scheduleWaitDeadline();
-    } catch (e) {}
+    } catch (e) { console.warn("[dualsub] first translation pause failed", e); }
   }
   function maybeResumeAfterFirstTranslation(clipIdx) {
     if (clipIdx !== 0) return;
@@ -1054,6 +1056,7 @@
       }
     }
     state.firstClipReady = true;
+    state.waitPausedAt = null;
     clearWaitTimer();
     removeWaitPauseGuard();
     // deferRender 的缓存命中路径 apply 后不重建渲染时间轴，依赖后续 rebuild 触发器；
@@ -1065,7 +1068,6 @@
     // 恢复播放的头几秒用户会看到上一帧的「翻译中…」残留（实测 3s）。
     if (!state.waitPausedByUs) return;
     state.waitPausedByUs = false;
-    state.waitPausedAt = null;
     var v = videoEl();
     if (v && v.paused) { var p = v.play(); if (p && p.catch) p.catch(function () {}); }
   }
@@ -1751,7 +1753,7 @@
       var l = state.listeners[i];
       try {
         l.target.removeEventListener(l.type, l.fn, l.opts);
-      } catch (e) {}
+      } catch (e) { console.warn("[dualsub] listener cleanup failed", l.type, e); }
     }
     state.listeners = [];
   }
@@ -1820,7 +1822,7 @@
         } else if (driver === "raf" && typeof cancelAnimationFrame === "function") {
           cancelAnimationFrame(handle);
         }
-      } catch (e) {}
+      } catch (e) { console.warn("[dualsub] render frame cancellation failed", driver, e); }
     }
     if (state.renderTimer != null) {
       clearInterval(state.renderTimer);
@@ -2077,7 +2079,9 @@
       var waitingVideo = videoEl();
       if (waitingVideo && waitingVideo.paused) {
         var resumePromise = waitingVideo.play();
-        if (resumePromise && resumePromise.catch) resumePromise.catch(function () {});
+        if (resumePromise && resumePromise.catch) resumePromise.catch(function (e) {
+          console.warn("[dualsub] teardown playback resume failed", e);
+        });
       }
     }
     stopRenderLoop();
@@ -2113,7 +2117,7 @@
         }),
       });
     } catch (e) {
-      // popup 没开时 sendMessage 会报错，忽略
+      // fail-soft-ok: popup 是可选接收者，关闭时通知可丢弃；再次打开会用 get-state 拉取当前轨道。
     }
   }
 
