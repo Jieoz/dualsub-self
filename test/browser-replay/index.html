@@ -19,6 +19,13 @@ if(scenario.startsWith('wait-paused-'))paused=true;
 v.pause=()=>{paused=true;report.pauseCalls++;if(!report.firstPauseAt)report.firstPauseAt=performance.now()-report.startedAt;};v.play=()=>{paused=false;report.playCalls++;report.lastPlayAt=performance.now()-report.startedAt;return Promise.resolve();};
 setInterval(()=>{if(!paused)now+=.1;v.dispatchEvent(new Event('timeupdate'))},100);
 addEventListener('error',e=>report.errors.push(String(e.error||e.message)));addEventListener('unhandledrejection',e=>report.errors.push('rejection:'+String(e.reason)));
+// Netflix 回放时钟从 0.5s 起走：首句 cue 窗口是 [300ms,900ms)。新版 Chrome 解析
+// TTML→安装时间轴→等待暂停只需 ~95ms，若时钟从 0.2s 起走，暂停瞬间 ct 仍停在首句
+// 之前，冻结帧本来就没有可显示的字幕内容（产品行为正确）——「等待期原文占位」
+// 这条断言在快环境里就永远采不到样本，且随解析速度在版本间翻转（CI Chrome>=145
+// 稳定红、旧 Chrome 121 稳定绿）。从 0.5s 起走让暂停时刻确定落在首句窗口内，
+// 快慢环境都确定性成立；TTML 源轨与「首单元 startMs=300ms 红线」断言保持不变。
+if(SITE==='netflix')now=.5;
 const cfg={enabled:true,globalConcurrency:scenario==='priority-overtake'?1:4,apiBaseUrl:scenario==='wait-config-missing'?'':'https://fixture.invalid/v1',apiKey:'x',apiModel:'x',waitForFirstTranslation:true,waitForFirstTranslationMs:3000,showOriginal:true,showTranslated:true};
 const storageData={['dualsub:'+location.origin]:cfg};let disableAt=0,srtCancelAt=0;
 let runtimeListener=null;window.chrome={storage:{local:{get(k,cb){setTimeout(()=>cb(storageData),0)},set(o,cb){Object.assign(storageData,o);if(disableAt&&Object.keys(o).some(k=>k.includes('cache-entry')))report.events.push({type:'cache-write-after-disable',keys:Object.keys(o),t:performance.now()-report.startedAt});if(srtCancelAt&&Object.keys(o).some(k=>k.includes('cache-entry')))report.events.push({type:'cache-write-after-srt-cancel',keys:Object.keys(o),t:performance.now()-report.startedAt});if(window.__onStorageSet)window.__onStorageSet(o);if(cb)cb()},remove(keys,cb){for(const k of [].concat(keys||[]))delete storageData[k];if(cb)cb()}}},runtime:{sendMessage(){},onMessage:{addListener(fn){runtimeListener=fn}}}};
