@@ -696,6 +696,9 @@
   }
 
   function fetchTranslation(endpoint, options) {
+    // An in-flight block may start another translation stage after a different
+    // block has seen access denied. Check at dispatch as well as at queue entry.
+    if (state.accessError) return Promise.reject(state.accessError);
     // Replay and non-extension consumers use their injected fetch implementation.
     if (!chrome.runtime.id || typeof chrome.runtime.connect !== "function") return fetch(endpoint, options);
     return new Promise(function (resolve, reject) {
