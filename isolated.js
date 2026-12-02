@@ -104,6 +104,7 @@
     renderTimer: null, // 仅无帧回调 API 时的兜底 setInterval id
     renderFrameHandle: null, // requestVideoFrameCallback / rAF 句柄
     trackRetryTimer: null,   // 轨道加载重试定时器
+    accessError: null, // 当前接口已拒绝请求。保存设置后允许再次尝试。
     trackFailure: null,      // 重试用尽后的失败原因,供 popup 显示
     renderDriver: null, // "vfc" | "raf" | "interval"，决定用哪个 cancel
     prefetchTimer: null, // 预取定时器 id（与渲染解耦、降频）
@@ -694,6 +695,38 @@
     }
   }
 
+  function fetchTranslation(endpoint, options) {
+    // An in-flight block may start another translation stage after a different
+    // block has seen access denied. Check at dispatch as well as at queue entry.
+    if (state.accessError) return Promise.reject(state.accessError);
+    // Replay and non-extension consumers use their injected fetch implementation.
+    if (!chrome.runtime.id || typeof chrome.runtime.connect !== "function") return fetch(endpoint, options);
+    return new Promise(function (resolve, reject) {
+      var port = chrome.runtime.connect({name: "dualsub-translation"});
+      var signal = options.signal;
+      function onAbort() {
+        reject(runtimeAbortError());
+        port.disconnect();
+      }
+      function clean() { if (signal) signal.removeEventListener("abort", onAbort); }
+      port.onDisconnect.addListener(function () {
+        var disconnected = chrome.runtime.lastError;
+        clean();
+        reject(new Error(disconnected ? "翻译连接中断，请重新载入扩展" : "翻译请求已关闭"));
+      });
+      port.onMessage.addListener(function (reply) {
+        clean();
+        if (reply.error) reject(new Error(reply.error));
+        else resolve({ok: reply.status >= 200 && reply.status < 300, status: reply.status, url: endpoint,
+          headers: new Headers({"content-type": reply.type || ""}), text: async function () { return reply.text; }});
+        port.disconnect();
+      });
+      if (signal && signal.aborted) { onAbort(); return; }
+      if (signal) signal.addEventListener("abort", onAbort, {once:true});
+      port.postMessage({endpoint: endpoint, body: options.body});
+    });
+  }
+
   async function loadOrTranslateClip(clip, segmentationMode, priority) {
     var identity = translationIdentitySnapshot();
     var generation = state.requestGeneration;
@@ -714,6 +747,7 @@
           if (!identity.apiBaseUrl || !identity.apiModel) throw new Error("translation configuration missing");
           // 不计算 contextBefore/contextAfter：跨块连贯性由整句送译保证
           // （translateSentenceScreens 一次发整段连续语音），不靠额外发相邻 cue。
+          if (state.accessError) throw state.accessError;
           var result = await Core.translateContextBlock({
             cues: clip.cues,
             bypassBoundary: clip.index === 0,
@@ -726,9 +760,16 @@
             maxVisualWidth: identity.maxLineChars,
             timeoutMs: Core.TRANSLATE_TIMEOUT_MS,
 
-            fetchImpl: function (u, o) { return fetch(u, o); },
+            fetchImpl: fetchTranslation,
             onUsage: function (usage) { pendingUsage.push(usage); },
             signal: context.controller ? context.controller.signal : undefined,
+          }).catch(function (err) {
+            if (Core.isAccessDenied(err) && isRuntimeRequestCurrent(context)) {
+              state.accessError = err;
+              clearWaitTimer();
+              releaseWaitPause();
+            }
+            throw err;
           });
           return { translated: result };
         }, priority == null ? 20 : priority);
@@ -1022,7 +1063,7 @@
     }, ms);
   }
   function maybePauseForFirstTranslation(clipIdx) {
-    if (!config.waitForFirstTranslation) { return; }
+    if (state.accessError || !config.waitForFirstTranslation) { return; }
     if (state.firstClipReady) { return; }
     if (clipIdx !== 0) { return; }
     // 等待从进入本代开始计时，不依赖视频当前是否暂停。重试/守卫接管不得续期。
@@ -1173,7 +1214,7 @@
     // 变成不受退避约束的无限重试 —— 正是「更深的窗口必须配合并发上限，否则 429 →
     // 退避 → 更卡」要避免的。所以每块只给一次复活，用 clipRevived 记账。
     if (state.clipState[idx] === "failed") {
-      if (priority !== 100) return;
+      if (state.accessError || priority !== 100) return;
       // API 未配全时复活无意义，避免无效重试 spam 警告；配齐 config 后 set-config 会清态并自动重试
       if (!config.apiBaseUrl || !config.apiModel || !config.apiKey) return;
       if (state.clipRevived[idx]) return;
@@ -1205,6 +1246,11 @@
       if (aborted) {
         state.clipState[idx] = "error";
         ensureRetryScheduler();
+        return;
+      }
+      if (Core.isAccessDenied(e)) {
+        state.clipState[idx] = "failed";
+        requestRender();
         return;
       }
       if (/configuration missing/i.test(String(e && e.message || ""))) {
@@ -2003,7 +2049,7 @@
     // 原文与译文是两条独立时间轴：译文可自由合并/重分屏，原文始终按当前源 cue 显示。
     var sourceIdx = Core.findCueIndexAt(state.cues, ms, -1);
     var sourceText = sourceIdx >= 0 && state.cues[sourceIdx] ? String(state.cues[sourceIdx].content || "") : "";
-    var st = state.clipState[unit.clipIdx];
+    var st = state.accessError && !trans ? "failed" : state.clipState[unit.clipIdx];
     // 未翻好时的指示标记（纯函数，见 core.clipDisplayFlags，便于单测）：
     //  - 有译文 → 都 false。
     //  - 无译文 + failed(达 maxFails) → 显「翻译失败」。
@@ -2051,7 +2097,7 @@
       r._trans.classList.remove("dualsub-hidden", "dualsub-failed", "dualsub-capretry");
       r._trans.classList.add("dualsub-pending");
     } else if (failed && config.showLoading && orig) {
-      r._trans.textContent = "翻译失败";
+      r._trans.textContent = state.accessError ? "翻译接口拒绝访问（" + state.accessError.code + "）" : "翻译失败";
       r._trans.classList.remove("dualsub-hidden", "dualsub-pending", "dualsub-capretry");
       r._trans.classList.add("dualsub-failed");
     } else if (capRetrying && config.showLoading && orig) {
@@ -2132,7 +2178,7 @@
         }),
         videoId: state.videoId,
         segmentationMode: state.segmentationMode,
-        playbackStatus: !config.enabled ? "已关闭" : state.trackFailure ? "源字幕加载失败" : !state.videoId ? "等待播放器提供字幕" :
+        playbackStatus: !config.enabled ? "已关闭" : state.accessError ? state.accessError.message + "。保存设置后重试" : state.trackFailure ? "源字幕加载失败" : !state.videoId ? "等待播放器提供字幕" :
           !state.tracks.length ? "等待源字幕" : !state.activeTrack ? (state.tracks.some(function (t) { return t.pending; }) ? "等待所选语言的源字幕" : "当前没有需要翻译的源字幕") :
           !state.cues.length ? "正在读取源字幕" : !config.apiBaseUrl || !config.apiKey || !config.apiModel ? "请配置翻译 API" :
           state.firstClipReady ? "双语字幕已就绪" : "正在等待首段译文",
@@ -2176,6 +2222,10 @@
         config.systemPrompt !== prevPrompt ||
         config.reasoningEffort !== prevReasoning ||
         config.maxLineChars !== prevMaxLineChars;
+      if (state.accessError) {
+        state.accessError = null;
+        apiChanged = true;
+      }
       if (apiChanged) {
         invalidateRuntimeRequests();
         state.clipBackoff = {};
@@ -2313,45 +2363,7 @@
       return true;
     }
 
-    if (msg.type === "test-connection") {
-      testConnection(msg.config)
-        .then(function (res) {
-          sendResponse(res);
-        })
-        .catch(function (e) {
-          sendResponse({ ok: false, error: String(e && e.message ? e.message : e) });
-        });
-      return true; // 异步响应
-    }
   });
-
-  /**
-   * 测试连接：用 popup 传来的 API 三件套发一条最小翻译请求。
-   * 在 isolated.js 里发（有 <all_urls> host 权限可跨域），把结果回传给 popup。
-   */
-  async function testConnection(cfg) {
-    cfg = cfg || {};
-    if (!cfg.apiBaseUrl || !cfg.apiModel) {
-      return { ok: false, error: "请先填写 apiBaseUrl 和 apiModel" };
-    }
-    try {
-      var connectionUsage = null;
-      var result = await Core.translateContextBlock({
-        cues: [{ start: 0, end: 1200, content: "hello world" }],
-        apiBaseUrl: cfg.apiBaseUrl, apiMode: cfg.apiMode,
-        apiKey: cfg.apiKey,
-        apiModel: cfg.apiModel,
-        targetLang: cfg.targetLang || "zh-Hans",
-        systemPrompt: cfg.systemPrompt,
-        reasoningEffort: cfg.reasoningEffort,
-        onUsage: function (usage) { connectionUsage = usage; },
-      });
-      var sample = result.units && result.units[0] && result.units[0].translation;
-      return sample ? { ok: true, sample: sample, usage: connectionUsage } : { ok: false, error: "接口未返回可显示的译文" };
-    } catch (e) {
-      return { ok: false, error: String(e && e.message ? e.message : e) };
-    }
-  }
 
   /* =====================================================
    * 启动

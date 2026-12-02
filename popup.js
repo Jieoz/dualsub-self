@@ -67,7 +67,7 @@
   function originOf(url) {
     try {
       var u = new URL(url);
-      if (u.origin === "https://www.youtube.com" || u.origin === "https://www.netflix.com") return u.origin;
+      if (u.origin === "https://www.youtube.com" || u.origin === "https://m.youtube.com" || u.origin === "https://www.netflix.com") return u.origin;
       return FALLBACK_ORIGIN;
     } catch (e) {
       return FALLBACK_ORIGIN;
@@ -305,14 +305,20 @@
         return;
       }
       setStatus("测试中…", "");
-      if (currentTabId == null) {
-        setStatus("请在 YouTube 页测试（测试请求由内容脚本发出）", "err");
+      var resp;
+      try {
+        var usageResult;
+        var result = await Core.translateContextBlock(Object.assign({}, cfg, {
+          cues: [{start: 0, end: 3200, content: "In a vacuum, the splash disappears."}],
+          bypassBoundary: true, onUsage: function (usage) { usageResult = usage; }
+        }));
+        var sample = result.units.map(function (unit) { return unit.translation; }).join(" ");
+        resp = {ok: !!sample, sample: sample, usage: usageResult, error: "接口未返回可显示的译文"};
+      } catch (error) {
+        setStatus("连接失败：" + error.message, "err");
         return;
       }
-      var resp = await sendToTab(currentTabId, { type: "test-connection", config: cfg });
-      if (!resp) {
-        setStatus("无响应：请在 YouTube 标签页打开并刷新后重试", "err");
-      } else if (resp.ok) {
+      if (resp.ok) {
         var usage = resp.usage || {};
         var tokenText = usage.total_tokens != null ? "\n本次请求 Token：" + usage.total_tokens : "";
         setStatus("连接成功 ✓\n示例翻译： " + (resp.sample || "") + tokenText, "ok");
