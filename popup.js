@@ -22,7 +22,7 @@
   var NUM_FIELDS = ["fontSize", "bottomOffset", "tailTrimMs"];
   var COLOR_FIELDS = ["fontColor", "transColor", "strokeColor"];
   var BOOL_FIELDS = ["enabled", "background", "transOnTop", "showOriginal", "showLoading", "waitForFirstTranslation"];
-  var SELECT_FIELDS = ["sourceLang", "fontWeight", "shadowStrength"];
+  var SELECT_FIELDS = ["apiMode", "sourceLang", "fontWeight", "shadowStrength"];
   // strokeWidth 是 0–3 的小数滑块，单独处理（NUM_FIELDS 走 parseInt 会截断小数）。
 
   function $(id) {
@@ -157,6 +157,7 @@
       updateStrokeWidthLabel();
     }
     // 固定选项的下拉（如 fontWeight / shadowStrength）：直接按值选中
+    if ($("apiMode")) trySetSelect("apiMode", config.apiMode || "auto");
     if ($("shadowStrength") && config.shadowStrength != null) {
       trySetSelect("shadowStrength", String(config.shadowStrength));
     }
@@ -209,7 +210,7 @@
       var o = document.createElement("option");
       o.value = t.code;
       var tag = /-asr$/.test(t.code) || t.kind === "asr" ? " [自动]" : "";
-      o.textContent = (t.name || t.code) + tag;
+      o.textContent = (t.name || t.code) + tag + (t.pending ? "（等待源字幕）" : "");
       sel.appendChild(o);
     });
     trySetSelect("sourceLang", want);
@@ -267,6 +268,7 @@
       if (resp && resp.tracks) {
         fillTracks(resp.tracks);
         trySetSelect("sourceLang", stored.sourceLang || "auto");
+        if ($("playbackStatus")) $("playbackStatus").textContent = resp.playbackStatus || "";
         updateUsageInfo(resp.apiUsage);
       }
     }

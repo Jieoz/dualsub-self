@@ -99,7 +99,7 @@
       });
     });
 
-    return matches.map(function (word) {
+    return matches.map(function (word, index) {
       if (!word.firstPiece || !word.lastPiece) return null;
       var first = word.firstPiece;
       var last = word.lastPiece;
@@ -122,6 +122,7 @@
         end: Math.min(rollingEnd, endBound),
         rollingEnd: rollingEnd,
         nativeTiming: word.nativeTiming,
+        sentenceEnd: /^[。！？!?]|^\.(?:["'”’)]*\s|$)/u.test(raw.slice(word.charEnd, matches[index + 1] ? matches[index + 1].charStart : raw.length)) && !/^(?:[A-Za-z]|Mr|Mrs|Ms|Dr|Prof|St)$/i.test(word.text),
       };
     }).filter(Boolean);
   }
@@ -514,6 +515,7 @@
         start: Math.round(start),
         end: Math.round(end),
         rollingEnd: Number.isFinite(rolling) && rolling >= end ? Math.round(rolling) : undefined,
+        sentenceEnd: !!token.sentenceEnd,
         nativeTiming: token.nativeTiming !== false,
       };
     });
@@ -586,6 +588,7 @@
         text: collapseWhitespace(token.text),
         startMs: toInt(token.start, 0),
         endMs: Math.max(toInt(token.end, 0), toInt(token.start, 0)),
+        sentenceEnd: !!token.sentenceEnd,
         nativeTiming: token.nativeTiming === true,
       };
     });
@@ -600,7 +603,7 @@
     // canonical 这一层还有 validateTokenSpanCoverage 的 fail-closed 契约：单元时间必须与
     // token 跨度严格相等，在这里动时间会直接违约。
     var identity = canonical.map(function (token) {
-      return [token.text, token.startMs, token.endMs, token.nativeTiming ? 1 : 0].join("\x1f");
+      return [token.text, token.startMs, token.endMs, token.sentenceEnd ? 1 : 0, token.nativeTiming ? 1 : 0].join("\x1f");
     }).join("\x1e");
     var fingerprint = hashCacheIdentity("token-v1\x1d" + identity);
     var tokens = canonical.map(function (token, index) {
@@ -610,6 +613,7 @@
         text: token.text,
         startMs: token.startMs,
         endMs: token.endMs,
+        sentenceEnd: !!token.sentenceEnd,
         nativeTiming: token.nativeTiming,
       };
     });
@@ -1069,7 +1073,8 @@
             text: token.text,
             start: token.startMs,
             end: token.endMs,
-            nativeTiming: token.nativeTiming,
+            sentenceEnd: !!token.sentenceEnd,
+        nativeTiming: token.nativeTiming,
           };
         }),
       };
@@ -1327,6 +1332,7 @@
           // rollingEnd 必须透传：它是滚动重复去重的唯一判据（见 timedJson3EventTokens）。
           // 在这里丢掉会让 appendTimelineTokens 回落到已夹的 end，重复词被渲染两次。
           rollingEnd: token && token.rollingEnd != null ? toInt(token.rollingEnd, 0) : undefined,
+          sentenceEnd: !!(token && token.sentenceEnd),
           nativeTiming: !!(token && token.nativeTiming),
         })).filter((token) => token.text) : undefined,
       }))
@@ -1832,6 +1838,7 @@
   var DEFAULT_CONFIG = {
     enabled: true,
     apiBaseUrl: "",
+    apiMode: "auto", // Base URL 默认 Chat；完整接口地址按路径识别。
     apiKey: "",
     apiModel: "gpt-4o-mini",
     sourceLang: "auto", // auto = 使用 manifest 候选顺序；显式值按 languageCode 选择
@@ -2027,7 +2034,7 @@
     "你是专业中文字幕翻译。源字幕可以是任意语言。先通读给出的连续语流，按整句理解，再用自然、准确、简洁的简体中文表达说话者的完整意思。\n" +
     "理解和可读性优先于逐词、逐行对齐；不得遗漏、重复、臆造，不为了凑成整句而补出源文没有的内容。\n" +
     "人称和视角跟随说话者：他说“我们”就译“我们”，即使句尾带“you guys”这类称呼也不改成人称代词。连接词只有在原文明说时才用，不要替原文补“既然”“所以”“但是”。\n" +
-    "中文字幕不输出中文句号“。”；疑问句和感叹句保留问号或感叹号，必要的逗号可以保留。专名、数字、单位和固定表达必须保持完整。\n" +
+    "中文字幕屏尾不输出中文句号“。”，一屏内仍有完整的两句时保留句间句号；疑问句和感叹句保留问号或感叹号，必要的逗号可以保留。专名、数字、单位和固定表达必须保持完整。\n" +
     "严格遵守随后给出的 JSON 协议，只返回 JSON，不要返回 Markdown、解释或思考过程。";
 
   // 先确定源语言，再在同一 languageCode 内选择质量更高的轨。人工轨只有 cue 级
@@ -2184,7 +2191,13 @@
       });
       picked = exact || prefix || null;
     }
-    picked = preferManualTrack(list, picked);
+    // 用完整元数据确定源语言，只在该语言内选择已经就绪的轨道。
+    var ready = list.filter(function (t) { return t && !t.pending; });
+    if (picked && picked.pending) {
+      var wanted = picked.languageCode;
+      picked = ready.find(function (t) { return t.languageCode === wanted; }) || null;
+    }
+    picked = preferManualTrack(ready, picked);
     // 中文源轨：返回 null，让调用侧走「无可用轨」分支，本扩展完全不介入。
     // 判据放在出口单点，auto 与显式 sourceLang 两条路都覆盖。
     if (picked && (isChineseTrackCode(picked.languageCode) || isChineseTrackCode(picked.code))) {
@@ -2555,7 +2568,7 @@
           // 使整轨语义恢复只用富余容量、绝不与首屏翻译抢占端点。默认直接执行（无闸门）。
           var doChat = function () {
             return chatCompletion({
-            apiBaseUrl: opts.apiBaseUrl,
+            apiBaseUrl: opts.apiBaseUrl, apiMode: opts.apiMode,
             apiKey: opts.apiKey,
             apiModel: opts.apiModel,
             temperature: opts.temperature,
@@ -2654,7 +2667,7 @@
         var doChat = (function (body) {
           return function () {
             return chatCompletion({
-              apiBaseUrl: opts.apiBaseUrl,
+              apiBaseUrl: opts.apiBaseUrl, apiMode: opts.apiMode,
               apiKey: opts.apiKey,
               apiModel: opts.apiModel,
               reasoningEffort: opts.reasoningEffort,
@@ -2710,7 +2723,7 @@
     try {
       var doChat = function () {
         return chatCompletion({
-          apiBaseUrl: opts.apiBaseUrl,
+          apiBaseUrl: opts.apiBaseUrl, apiMode: opts.apiMode,
           apiKey: opts.apiKey,
           apiModel: opts.apiModel,
           reasoningEffort: opts.reasoningEffort,
@@ -3045,7 +3058,7 @@
         if (pieces[k].endsSentence) {
           // 跨句合并：模型把两句并进一屏。lenient 下接受次优显示（内容没丢，只是断句
           // 少一次），strict 下 fail-closed（ds-40-v18 的教训只在严格模式有意义）。
-          if (!opts.lenient) throw new Error("screen coverage crosses sentence boundary");
+          if (!opts.lenient || opts.strictSoft) throw new Error("screen coverage crosses sentence boundary");
           break;
         }
       }
@@ -3159,7 +3172,7 @@
     var lastError = null;
     for (var attempt = 0; attempt < 2; attempt++) {
       var content = await chatCompletion({
-        apiBaseUrl: opts.apiBaseUrl,
+        apiBaseUrl: opts.apiBaseUrl, apiMode: opts.apiMode,
         apiKey: opts.apiKey,
         apiModel: opts.apiModel,
         temperature: opts.temperature,
@@ -3328,7 +3341,7 @@
   // 源词 >14 时程序侧兜底拆屏；prompt 强调 sourceFrom/sourceTo 准确性。
   // v15: 语义主路径（semanticOnly）。
   // v16: 提示词要求每屏中文本地闭合；语义路径接可读性合并，合并处补逗号。
-  var BLOCK_CONTRACT_VERSION = "block-v21";
+  var BLOCK_CONTRACT_VERSION = "block-v22";
 
   var BLOCK_SEGMENT_MAX_GAP_MS = 750;
   var BLOCK_MIN_DISPLAY_MS = 300;
@@ -3406,7 +3419,7 @@
       var originalText = joinRestoredWords(span.map(function (token) { return token.text; }));
       if (segment.sourceFingerprint != null && segment.sourceFingerprint !== sourceFingerprint) throw new Error("semantic translation source fingerprint mismatch");
       if (segment.sourceTextHash != null && segment.sourceTextHash !== hashCacheIdentity(originalText)) throw new Error("semantic translation source text mismatch");
-      var translation = sanitizeSubtitleLine(String(segment.translation == null ? "" : segment.translation)).replace(/。/g, "");
+      var translation = sanitizeSubtitleLine(String(segment.translation == null ? "" : segment.translation)).replace(/。+$/u, "");
       // 过宽不再让整个 clip 失败：整块回退英文远比一行略宽严重。
       // 这里只标记 overflow，由显示层分屏承担；token span 不因此改变。
       var overflow = semanticDisplayWidth(translation) > maxVisualWidth * 2 + DISPLAY_SOFT_OVERFLOW;
@@ -3422,12 +3435,35 @@
         srcEnd: segment.tokenEnd,
         semanticGroupId: "sg" + index,
         displayOverflow: overflow,
+        sentenceEnd: span[span.length - 1].sentenceEnd === true,
       };
       cursor = segment.tokenEnd;
       return unit;
     });
     if (cursor !== tokens.length) throw new Error("semantic translation coverage tail missing");
-    return output;
+    // 只在译文句数和源词句界一一对应时换屏，保留原词起点和覆盖范围。
+    return output.flatMap(function (unit) {
+      if (!unit.translation.includes("。")) return [unit];
+      var sentences = unit.translation.split(/。+/u).map(function (s) { return s.trim(); }).filter(Boolean);
+      var cuts = [];
+      for (var n = unit.tokenStart; n < unit.tokenEnd - 1; n++) {
+        if (tokens[n].sentenceEnd || SENTENCE_FINAL_RE.test(tokens[n].text)) cuts.push(n + 1);
+      }
+      if (sentences.length !== cuts.length + 1 || !cuts.length) {
+        unit.translation = sentences.join("；");
+        return [unit];
+      }
+      var start = unit.tokenStart;
+      return cuts.concat(unit.tokenEnd).map(function (end, i) {
+        var span = tokens.slice(start, end);
+        var part = Object.assign({}, unit, { unitId: unit.unitId + ":s" + i, tokenStart: start, tokenEnd: end,
+          srcStart: start + 1, srcEnd: end, originalText: joinRestoredWords(span.map(function (t) { return t.text; })),
+          startMs: span[0].startMs, endMs: span[span.length - 1].endMs, translation: sentences[i],
+          sentenceEnd: i < cuts.length || unit.sentenceEnd, displayOverflow: semanticDisplayWidth(sentences[i]) > maxVisualWidth * 2 + DISPLAY_SOFT_OVERFLOW });
+        start = end;
+        return part;
+      });
+    });
   }
 
   /**
@@ -3520,7 +3556,7 @@
     // 原文句末判据与整句协议的硬约束同口径（SENTENCE_FINAL_RE），不把两句焊进一屏。
     function mergePair(a, b) {
       if ((b.pauseGroupId || 0) !== (a.pauseGroupId || 0)) return null; // 不跨长停顿（真实静音边界）
-      if (endsWithSentenceFinal(a.translation)) return null;
+      if (a.sentenceEnd || endsWithSentenceFinal(a.translation)) return null;
       // 原文前屏已是句末时，只允许并入同样完整的下一句（「I don't know. | Doesn't matter.」
       // → 「我不知道，无所谓」），不许把上一句的尾巴和下一句的半句拼进一屏（ds-40-v18 第 18 屏）。
       if (SENTENCE_FINAL_RE.test(collapseWhitespace(a.originalText || "")) &&
@@ -3535,6 +3571,7 @@
         // token span 取并集：coverage ledger 靠它验证「每个源词恰好覆盖一次」。
         tokenStart: a.tokenStart,
         tokenEnd: b.tokenEnd,
+        sentenceEnd: b.sentenceEnd,
         originalText: joinDisplayScreens(a.originalText, b.originalText),
         translation: mergedText,
         startMs: a.startMs,   // 红线：出现时刻取前屏，绝不前推
@@ -3718,9 +3755,10 @@
     } else {
       var semantic = await restoreAndPackTokens({
         tokens: timeline.tokens,
-        apiBaseUrl: opts.apiBaseUrl,
+        apiBaseUrl: opts.apiBaseUrl, apiMode: opts.apiMode,
         apiKey: opts.apiKey,
         apiModel: opts.apiModel,
+        reasoningEffort: opts.reasoningEffort,
         targetLang: opts.targetLang,
         systemPrompt: opts.boundarySystemPrompt,
         preferredMaxWords: opts.preferredMaxWords,
@@ -3751,9 +3789,24 @@
       });
     }
     if (tokenCursor !== timeline.tokens.length) throw new Error("semantic token packing coverage mismatch");
+    // JSON3 词级时间与原始句号分别保存。把明确句尾作为模型可用的切屏点。
+    semanticCues = semanticCues.flatMap(function (piece) {
+      var start = piece.tokenStart, result = [];
+      for (var i = start; i < piece.tokenEnd; i++) {
+        var end = timeline.tokens[i].sentenceEnd;
+        if (!end && i + 1 !== piece.tokenEnd) continue;
+        var span = timeline.tokens.slice(start, i + 1);
+        var content = start === piece.tokenStart && i + 1 === piece.tokenEnd ? piece.content : joinRestoredWords(span.map(function (t) { return t.text; }));
+        if (end && !SENTENCE_FINAL_RE.test(content)) content += ".";
+        result.push(Object.assign({}, piece, { content: content, start: span[0].startMs, end: span[span.length - 1].endMs,
+          tokenStart: start, tokenEnd: i + 1, tokens: span }));
+        start = i + 1;
+      }
+      return result;
+    });
     var screens = await translateSentenceScreens({
       pieces: semanticCues,
-      apiBaseUrl: opts.apiBaseUrl,
+      apiBaseUrl: opts.apiBaseUrl, apiMode: opts.apiMode,
       apiKey: opts.apiKey,
       apiModel: opts.apiModel,
       targetLang: opts.targetLang,
@@ -3805,8 +3858,13 @@
   async function chatCompletion(opts) {
     var fetchImpl = opts.fetchImpl || (typeof fetch !== "undefined" ? fetch : null);
     if (!fetchImpl) throw new Error("no fetch implementation available");
-    var url = chatCompletionsUrl(opts.apiBaseUrl);
-    var body = {
+    var api = translationEndpoint(opts.apiBaseUrl, opts.apiMode);
+    var url = api.url;
+    var responses = api.mode === "codex_responses";
+    var body = responses ? {
+      model: opts.apiModel, instructions: opts.systemContent, store: false, stream: true,
+      input: [{ role: "user", content: [{ type: "input_text", text: opts.userContent }] }],
+    } : {
       model: opts.apiModel,
       temperature: typeof opts.temperature === "number" ? opts.temperature : 0.3,
       messages: [
@@ -3815,10 +3873,13 @@
       ],
     };
     var re = opts.reasoningEffort;
-    var reKey = reasoningEffortKey(opts.apiBaseUrl, opts.apiModel);
+    var reKey = reasoningEffortKey(url, opts.apiModel);
     // 已知该端点/模型不认识这个字段就别再发（下面 400 分支会记住）。
     var sendReasoningEffort = !!(re && re !== "default" && re !== "none") && !REASONING_EFFORT_UNSUPPORTED[reKey];
-    if (sendReasoningEffort) body.reasoning_effort = String(re);
+    if (sendReasoningEffort) {
+      if (responses) body.reasoning = { effort: String(re) };
+      else body.reasoning_effort = String(re);
+    }
     var timeoutMs = typeof opts.timeoutMs === "number" ? opts.timeoutMs : TRANSLATE_TIMEOUT_MS;
     // 一次逻辑请求 = 首次尝试 + reasoning_effort 兼容性重试 + 响应解码，共用同一个
     // 绝对截止时间：慢 400 之后的重试不得重置计时，过期后也不得再发起新请求。
@@ -3879,10 +3940,12 @@
         var contentType = responseContentType(resp);
         if (/text\/html|application\/xhtml/i.test(contentType) || /^\s*</.test(responseText)) throw htmlApiResponseError(resp, contentType);
         try {
-          if (responseText) data = JSON.parse(responseText);
+          if (responses && resp.ok && (/text\/event-stream/i.test(contentType) || /^\s*(?:event:|data:|:)/.test(responseText))) {
+            data = completedResponseEvent(responseText);
+          } else if (responseText) data = JSON.parse(responseText);
           else if (typeof resp.json === "function") data = await resp.json();
         } catch (e) {
-          if (e && e.name === "AbortError") throw e;
+          if (e && (e.name === "AbortError" || e.name === "ResponsesError")) throw e;
           throw malformedApiResponseError(resp, contentType);
         }
       }
@@ -3911,9 +3974,11 @@
         throw httpErr;
       }
       if (externalSignal && externalSignal.aborted) throw runtimeAbortErrorForCore();
+      var responseTextOutput = responses ? readResponsesText(data) : null;
       if (typeof opts.onUsage === "function" && data && data.usage) {
         try { opts.onUsage(data.usage); } catch (_) {}
       }
+      if (responses) return responseTextOutput;
       return data && data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : "";
     } catch (e) {
       var aborted = e && (e.name === "AbortError" || /abort/i.test(String(e.message || "")));
@@ -3986,6 +4051,50 @@
     var b = String(base || "").trim().replace(/\/+$/, "");
     if (/\/chat\/completions$/i.test(b)) return b;
     return joinUrl(b, "/chat/completions");
+  }
+
+  function translationEndpoint(base, mode) {
+    var value = String(base || "").trim().replace(/\/+$/, "");
+    var complete = /\/(responses|chat\/completions)$/i.exec(value);
+    var fromUrl = complete && (complete[1].toLowerCase() === "responses" ? "codex_responses" : "chat_completions");
+    if (!mode || mode === "auto") mode = fromUrl || "chat_completions";
+    if (mode !== "codex_responses" && mode !== "chat_completions") throw new Error("未知的翻译 API 协议");
+    if (fromUrl && fromUrl !== mode) throw new Error("完整接口地址与所选 API 协议不一致");
+    return { mode: mode, url: fromUrl ? value : joinUrl(value, mode === "codex_responses" ? "/responses" : "/chat/completions") };
+  }
+
+  function responsesError(reason) {
+    var err = new Error("Responses 翻译失败（" + reason + "）");
+    err.name = "ResponsesError";
+    return err;
+  }
+
+  // Wait for the terminal event. Deltas or [DONE] alone cannot certify a full subtitle.
+  function completedResponseEvent(text) {
+    var blocks = text.replace(/\r\n?/g, "\n").split(/\n\n+/);
+    for (var i = 0; i < blocks.length; i++) {
+      var payload = blocks[i].split("\n").filter(function (line) { return line.indexOf("data:") === 0; })
+        .map(function (line) { return line.slice(5).trimStart(); }).join("\n");
+      if (!payload || payload === "[DONE]") continue;
+      var event = JSON.parse(payload);
+      if (event.type === "response.completed") return event.response;
+      if (["response.failed", "response.incomplete", "error"].includes(event.type)) throw responsesError(event.type);
+    }
+    throw responsesError("缺少完成事件");
+  }
+
+  function readResponsesText(data) {
+    if (!data || data.error || (data.status && data.status !== "completed")) throw responsesError("响应未完成");
+    var parts = [];
+    (Array.isArray(data.output) ? data.output : []).forEach(function (item) {
+      if (item.type !== "message" || (item.role && item.role !== "assistant")) return;
+      (item.content || []).forEach(function (part) {
+        if (part.type === "output_text" && typeof part.text === "string") parts.push(part.text);
+      });
+    });
+    var text = parts.join("") || (typeof data.output_text === "string" ? data.output_text : "");
+    if (!text.trim()) throw responsesError("没有输出译文");
+    return text;
   }
 
   /** 拼接 base 和 path，避免重复/缺失斜杠 */
@@ -4410,6 +4519,7 @@
       parts.targetLang || "",
       parts.apiModel || "",
       hashCacheIdentity(normalizedBase),
+      parts.apiMode || "auto",
       hashCacheIdentity((parts.systemPrompt || DEFAULT_SYSTEM_PROMPT) + "\n" + (parts.blockSystemPrompt || DEFAULT_BLOCK_TRANSLATION_PROMPT)),
       parts.reasoningEffort || "default",
       parts.maxLineChars != null ? Number(parts.maxLineChars) : "",
@@ -4571,21 +4681,25 @@
       var raw = content.files[i];
       if (!raw || typeof raw !== "object") return rejectManifest("file[" + i + "]-shape");
       var rawUrl = String(raw.url == null ? "" : raw.url);
-      if (!rawUrl || rawUrl.length > 8192) return rejectManifest("file[" + i + "]-url");
-      var parsed;
-      try { parsed = new URL(rawUrl); }
-      // fail-soft-ok: 拒收原因经 rejectReason 上报给调用方 console.warn，非静默吞错（静态门禁无法识别该参数路径）。
-      catch (e) { return rejectManifest("file[" + i + "]-url-parse"); }
-      var host = String(parsed.hostname || "").toLowerCase();
-      if (parsed.protocol !== "https:" || !adapter.trustedHostRe.test(host) ||
-        !adapter.pathRe.test(parsed.pathname)) return rejectManifest("file[" + i + "]-host-or-path");
+      var pending = adapter.id === "youtube" && raw.pending === true && raw.url == null;
+      var parsed = null;
+      if (!pending) {
+        if (!rawUrl || rawUrl.length > 8192) return rejectManifest("file[" + i + "]-url");
+        try { parsed = new URL(rawUrl); }
+        // fail-soft-ok: 拒收原因经 rejectReason 上报给调用方 console.warn，非静默吞错（静态门禁无法识别该参数路径）。
+        catch (e) { return rejectManifest("file[" + i + "]-url-parse"); }
+        var host = String(parsed.hostname || "").toLowerCase();
+        if (parsed.protocol !== "https:" || !adapter.trustedHostRe.test(host) ||
+          !adapter.pathRe.test(parsed.pathname)) return rejectManifest("file[" + i + "]-host-or-path");
+      }
       var code = String(raw.code == null ? "" : raw.code);
       var languageCode = String(raw.languageCode == null ? "" : raw.languageCode);
       var name = String(raw.name == null ? code : raw.name);
       var kind = String(raw.kind == null ? "" : raw.kind);
       if (!/^[A-Za-z0-9_.-]{1,64}$/.test(languageCode) || name.length > 256 || (kind !== "" && kind !== "asr")) return rejectManifest("file[" + i + "]-meta");
       // URL 与元数据的交叉校验规则由适配器自己给出，不在这里按站点分支。
-      if (!adapter.checkTrackUrl(parsed, {
+      if (pending && code !== languageCode + (kind === "asr" ? "-asr" : "")) return rejectManifest("pending-meta");
+      if (!pending && !adapter.checkTrackUrl(parsed, {
         videoId: videoId, code: code, languageCode: languageCode, kind: kind,
       })) return rejectManifest("file[" + i + "]-cross-check");
       var identity = [code, languageCode, kind].join("\x1f");
@@ -4593,7 +4707,9 @@
       identities[identity] = true;
       // kind 必须保留：auto 选轨靠 kind="asr" 那条轨的 languageCode 判定音轨语言
       // （轨顺序不保证原语言在前，其他元数据无法区分原语言轨和人工翻译轨）。
-      files.push({ name: name, code: code, languageCode: languageCode, kind: kind, url: parsed.toString() });
+      var file = { name: name, code: code, languageCode: languageCode, kind: kind, url: pending ? null : parsed.toString() };
+      if (pending) file.pending = true;
+      files.push(file);
     }
     return { site: adapter.id, videoId: videoId, files: files };
   }

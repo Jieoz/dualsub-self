@@ -119,20 +119,11 @@
       if (!captionTracks || !captionTracks.length) return;
 
       var files = [];
-      var allHavePot = true;
+      // 保留完整语言清单；未就绪的轨仅发布元数据，没有可请求的 URL。
       for (var i = 0; i < captionTracks.length; i++) {
         var t = captionTracks[i];
         var rawUrl = t.baseUrl || t.url;
-        if (!rawUrl) continue;
-
-        // 没有 pot 签名 → 还没准备好，本轮整体跳过等下次轮询
-        if (!hasPot(rawUrl)) {
-          allHavePot = false;
-          break;
-        }
-
-        var url = normalizeUrl(rawUrl);
-        if (!url) continue;
+        var url = rawUrl && hasPot(rawUrl) ? normalizeUrl(rawUrl) : null;
 
         var vss = t.vss_id || t.vssId || "";
         var lang = t.languageCode || vss.replace(/^[.a]*[.]/, "") || "und";
@@ -159,11 +150,12 @@
           code: code,
           languageCode: lang,
           kind: t.kind || (isAsr ? "asr" : ""),
+          pending: !url,
           url: url,
         });
       }
 
-      if (!allHavePot || !files.length) return;
+      if (!files.length) return;
 
       // 签名去重：videoId + 所有 url 拼起来
       var signature =
