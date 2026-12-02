@@ -171,12 +171,15 @@
         <div class="body">
           <label for="apiBaseUrl">API Base URL</label>
           <input type="text" id="apiBaseUrl" placeholder="https://api.openai.com/v1" />
+          <label for="apiMode">API 协议</label>
+          <select id="apiMode"><option value="auto">按地址识别（默认 Chat Completions）</option><option value="codex_responses">Responses</option><option value="chat_completions">Chat Completions</option></select>
           <label for="apiKey">API Key</label>
           <input type="password" id="apiKey" placeholder="sk-..." />
           <label for="apiModel">模型</label>
           <input type="text" id="apiModel" placeholder="gpt-4o-mini" />
           <button id="testBtn" class="secondary">测试连接</button>
           <div class="hint">密钥仅存本地 chrome.storage，只发往你填写的端点。</div>
+          <div id="playbackStatus" class="hint"></div>
           <div id="usageInfo" class="hint">本页尚无可统计的 API Token</div>
         </div>
       </section>

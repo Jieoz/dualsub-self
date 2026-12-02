@@ -338,7 +338,7 @@
 
   function translationIdentitySnapshot() {
     return {
-      apiBaseUrl: config.apiBaseUrl,
+      apiBaseUrl: config.apiBaseUrl, apiMode: config.apiMode,
       apiKey: config.apiKey,
       apiModel: config.apiModel,
       targetLang: config.targetLang,
@@ -355,7 +355,7 @@
       trackCode: state.activeTrack ? state.activeTrack.code : "",
       targetLang: identity.targetLang,
       apiModel: identity.apiModel,
-      apiBaseUrl: identity.apiBaseUrl,
+      apiBaseUrl: identity.apiBaseUrl, apiMode: identity.apiMode,
       systemPrompt: identity.systemPrompt || "",
       reasoningEffort: identity.reasoningEffort,
       maxLineChars: identity.maxLineChars,
@@ -453,7 +453,7 @@
       }
       return;
     }
-    if (state.activeTrack && state.activeTrack.url === track.url && state.cues.length) {
+    if (state.activeTrack && state.activeTrack.url === track.url) {
       return; // 已经在用这条轨道且已加载
     }
     switchTrack(track);
@@ -717,7 +717,7 @@
           var result = await Core.translateContextBlock({
             cues: clip.cues,
             bypassBoundary: clip.index === 0,
-            apiBaseUrl: identity.apiBaseUrl,
+            apiBaseUrl: identity.apiBaseUrl, apiMode: identity.apiMode,
             apiKey: identity.apiKey,
             apiModel: identity.apiModel,
             targetLang: identity.targetLang,
@@ -2113,7 +2113,7 @@
         origin: location.origin,
         videoId: state.videoId,
         tracks: state.tracks.map(function (t) {
-          return { code: t.code, name: t.name, languageCode: t.languageCode, kind: t.kind };
+          return { code: t.code, name: t.name, languageCode: t.languageCode, kind: t.kind, pending: !!t.pending };
         }),
       });
     } catch (e) {
@@ -2128,10 +2128,14 @@
       sendResponse({
         config: config,
         tracks: state.tracks.map(function (t) {
-          return { code: t.code, name: t.name, languageCode: t.languageCode, kind: t.kind };
+          return { code: t.code, name: t.name, languageCode: t.languageCode, kind: t.kind, pending: !!t.pending };
         }),
         videoId: state.videoId,
         segmentationMode: state.segmentationMode,
+        playbackStatus: !config.enabled ? "已关闭" : state.trackFailure ? "源字幕加载失败" : !state.videoId ? "等待播放器提供字幕" :
+          !state.tracks.length ? "等待源字幕" : !state.activeTrack ? (state.tracks.some(function (t) { return t.pending; }) ? "等待所选语言的源字幕" : "当前没有需要翻译的源字幕") :
+          !state.cues.length ? "正在读取源字幕" : !config.apiBaseUrl || !config.apiKey || !config.apiModel ? "请配置翻译 API" :
+          state.firstClipReady ? "双语字幕已就绪" : "正在等待首段译文",
         apiUsage: Object.assign({}, state.apiUsage),
       });
       return true;
@@ -2147,6 +2151,7 @@
       var prevModel = config.apiModel;
       var prevTarget = config.targetLang;
       var prevBase = config.apiBaseUrl;
+      var prevMode = config.apiMode;
       var prevKey = config.apiKey;
       var prevPrompt = config.systemPrompt;
       var prevReasoning = config.reasoningEffort;
@@ -2157,7 +2162,7 @@
       applyStyleVars();
       // 用户改了 API/语言/模型 → 视为手动重试：清退避，让停掉的 clip 能重翻
       var apiChanged =
-        config.apiBaseUrl !== prevBase ||
+        config.apiBaseUrl !== prevBase || config.apiMode !== prevMode ||
         config.apiKey !== prevKey ||
         config.apiModel !== prevModel ||
         config.targetLang !== prevTarget ||
@@ -2165,7 +2170,7 @@
         config.reasoningEffort !== prevReasoning ||
         config.maxLineChars !== prevMaxLineChars;
       var translationIdentityChanged =
-        config.apiBaseUrl !== prevBase ||
+        config.apiBaseUrl !== prevBase || config.apiMode !== prevMode ||
         config.apiModel !== prevModel ||
         config.targetLang !== prevTarget ||
         config.systemPrompt !== prevPrompt ||
@@ -2333,7 +2338,7 @@
       var connectionUsage = null;
       var result = await Core.translateContextBlock({
         cues: [{ start: 0, end: 1200, content: "hello world" }],
-        apiBaseUrl: cfg.apiBaseUrl,
+        apiBaseUrl: cfg.apiBaseUrl, apiMode: cfg.apiMode,
         apiKey: cfg.apiKey,
         apiModel: cfg.apiModel,
         targetLang: cfg.targetLang || "zh-Hans",
@@ -2341,7 +2346,8 @@
         reasoningEffort: cfg.reasoningEffort,
         onUsage: function (usage) { connectionUsage = usage; },
       });
-      return { ok: true, sample: result.units && result.units[0] ? result.units[0].translation : "(空响应)", usage: connectionUsage };
+      var sample = result.units && result.units[0] && result.units[0].translation;
+      return sample ? { ok: true, sample: sample, usage: connectionUsage } : { ok: false, error: "接口未返回可显示的译文" };
     } catch (e) {
       return { ok: false, error: String(e && e.message ? e.message : e) };
     }
