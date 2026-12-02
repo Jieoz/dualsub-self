@@ -2585,7 +2585,8 @@
           plan = parseBoundaryPlanResponse(response, planGroups);
           break;
         } catch (error) {
-          if (error && /translate aborted|translate timeout|translate network|translate HTTP/i.test(String(error.message || error))) throw error;
+          // fail-soft-ok: retry invalid boundary data locally and report invalid plan after the final attempt.
+          if (isAccessDenied(error) || (error && /translate aborted|translate timeout|translate network|translate HTTP/i.test(String(error.message || error)))) throw error;
           plan = null;
         }
       }
@@ -2696,7 +2697,7 @@
         if (typeof opts.onRefineFailure === "function") {
           try { opts.onRefineFailure(String((error && error.message) || error)); } catch (_) {}
         }
-        if (error && /translate aborted/i.test(String(error.message || error))) throw error;
+        if (isAccessDenied(error) || (error && /translate aborted/i.test(String(error.message || error)))) throw error;
       }
     }
     return out;
@@ -2739,7 +2740,8 @@
       var response = typeof displayRunner === "function" ? await displayRunner(doChat) : await doChat();
       return parseDisplayCutsResponse(response, ids);
     } catch (error) {
-      if (error && /translate aborted/i.test(String(error.message || error))) throw error;
+      // fail-soft-ok: visual annotations are optional; an empty list keeps the semantic cuts.
+      if (isAccessDenied(error) || (error && /translate aborted/i.test(String(error.message || error)))) throw error;
       return [];
     }
   }
@@ -3896,8 +3898,11 @@
     var fetchOpts = {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + (opts.apiKey || "") },
+      credentials: "omit",
+      redirect: "error",
       body: JSON.stringify(body),
     };
+    if (responses) fetchOpts.headers.Accept = "text/event-stream, application/json";
     var timer = null;
     var timeoutTriggered = false;
     var externalSignal = opts.signal || null;
@@ -3928,6 +3933,12 @@
     try {
       var resp = await fetchImpl(url, fetchOpts);
       headersReceived = true;
+      if (externalSignal && externalSignal.aborted) throw runtimeAbortErrorForCore();
+      if (deadlineAt > 0 && Date.now() >= deadlineAt) throw new Error("translate timeout (" + timeoutMs + "ms)");
+      if (resp.status === 401 || resp.status === 403) {
+        throw responseError(resp.status === 401 ? "HTTP 401：翻译接口认证失败，请核对 API Key" :
+          "HTTP 403：翻译接口拒绝访问，请核对接口授权和模型权限", resp);
+      }
       var data = null;
       var responseText = "";
       if (typeof resp.text === "function") {
@@ -4352,6 +4363,10 @@
    *  - "timeout"：AbortController 超时（message 含 "timeout"）。
    *  - "other"：其余网络/HTTP 错误（不触发降并发）。
    */
+  function isAccessDenied(err) {
+    return !!err && (String(err.code) === "401" || String(err.code) === "403");
+  }
+
   function errorKind(err) {
     if (!err) return "other";
     var msg = String(err.code || "") + " " + String(err.message || err);
@@ -5136,6 +5151,8 @@
     prioritizePrefetch: prioritizePrefetch,
     makeAdaptiveGate: makeAdaptiveGate,
     errorKind: errorKind,
+    isAccessDenied: isAccessDenied,
+    translationEndpoint: translationEndpoint,
     DEFAULT_CONFIG: DEFAULT_CONFIG,
     DEFAULT_SYSTEM_PROMPT: DEFAULT_SYSTEM_PROMPT,
     DEFAULT_RESTORATION_PROMPT: DEFAULT_RESTORATION_PROMPT,

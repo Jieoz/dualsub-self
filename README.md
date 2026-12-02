@@ -22,7 +22,9 @@
 
 ## 安装（加载已解压的扩展程序）
 
-当前版本：**v0.11.11**。可从 [GitHub Releases](https://github.com/Jieoz/dualsub-self/releases/tag/v0.11.11) 下载 Chrome MV3 安装包。
+当前版本：**v0.11.12**。从 [GitHub Releases](https://github.com/Jieoz/dualsub-self/releases/tag/v0.11.12) 下载 Chrome MV3 安装包。
+
+播放时，扩展后台直接请求你为该站点保存的翻译接口。服务器返回 HTTP 401 或 403 时，播放器显示原因并停止发送后续翻译请求。已经加载的原文和已缓存的译文仍可观看。在设置中核对接口地址、密钥和模型权限后点击「保存」即可重试。「测试连接」可直接在弹窗用一条字幕检查当前填写的配置。
 
 v0.11.11 在设置中增加 API 协议选择。填写基础地址时默认沿用 Chat Completions；使用 Responses 服务时请选择 Responses，或填写完整的 `/responses` 地址。插件按本次选择发送请求并读取完成事件。字幕按源轨上的句末和词级时间换屏，遇到无法可靠对齐的中文句间停顿时保留分隔。多语言视频的源轨就绪后即可取用，其他语言可以继续等待。
 

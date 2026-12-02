@@ -50,6 +50,15 @@ async function verify() {
   assert.equal(await Core.chatCompletion({...opts, apiMode:"auto",apiBaseUrl:base+"/responses",fetchImpl:async()=>sse([{type:"response.output_text.delta",delta:"忽略"},terminal])}),"真空");
   await assert.rejects(Core.chatCompletion({...opts, fetchImpl:async()=>sse([{type:"response.output_text.delta",delta:"片段"}])}),/完成事件/);
   await assert.rejects(Core.chatCompletion({...opts,apiBaseUrl:base+"/chat/completions"}),/不一致/);
+  for (const status of [401, 403]) {
+    for (const text of ["", "<html>redacted-fixture</html>", '{"error":{"message":"redacted-fixture"}}']) {
+      let attempts = 0;
+      await assert.rejects(Core.translateContextBlock({ ...opts, cues: source.slice(0, 3),
+        fetchImpl: async () => { attempts++; return new Response(text, {status}); }
+      }), err => err.code === String(status) && /拒绝|认证/.test(err.message) && !/redacted-fixture|JSON/.test(err.message));
+      assert.equal(attempts, 1);
+    }
+  }
   for (const payload of [{status:"incomplete",output_text:"部分"},{output:[]}]) {
     await assert.rejects(Core.chatCompletion({...opts,fetchImpl:async()=>new Response(JSON.stringify(payload))}));
   }

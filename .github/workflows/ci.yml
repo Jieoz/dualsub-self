@@ -26,6 +26,7 @@ jobs:
           node --check main.js
           node --check isolated.js
           node --check popup.js
+          node --check background.js
           node --check test/e2e-harness.js
           node --check test/browser-replay/run.js
           node --check test/browser-popup/run.js
@@ -39,7 +40,9 @@ jobs:
           node test/check-silent-catch.test.js
           node test/check-silent-catch.js
       - name: Unit and regression tests
-        run: node test/run-tests.js
+        run: |
+          node test/run-tests.js
+          node test/worker.test.js
       - name: Semantic adversarial corpus
         run: node test/run-semantic-corpus.js
       - name: Offline structural E2E
