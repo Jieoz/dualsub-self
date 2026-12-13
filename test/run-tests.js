@@ -2238,7 +2238,7 @@ test("parseScreenCoverageResponse 结构缺口降级补空屏，不再连坐整�
 });
 
 test("提示词改变显示形态必须伴随缓存契约升版", () => {
-  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v22");
+  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v23");
   assert.ok(!/每屏译文以句号/.test(Core.DEFAULT_SYSTEM_PROMPT), "提示词不得同时要求写句号又禁止句号");
   // 2026-10-01 真轨：示例里把 "I could get my hands on" 写成「烧水的速度还比炉灶快得多」，
   // 等于教模型臆造；ds-40-r1001 出现「也就是在北美这边」「至于测试结果，稍后再看」。
@@ -5172,6 +5172,8 @@ test("buildSrt：兼容 isolated.js 的 start/end 命名", () => {
   require("./transport-config.test.js");
   passed++;
   passed += await require("./playback-lifecycle.test.js")();
+  passed += await require("./readability-quality.test.js")();
+  passed += await require("./sentence-grouping.test.js")();
   await Promise.all(pendingTests);
   const waitLifecycle = require("./wait-lifecycle.test.js");
   passed += waitLifecycle.total - waitLifecycle.failed;

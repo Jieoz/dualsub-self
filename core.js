@@ -3162,7 +3162,8 @@
     if (!pieces.length) return [];
     var sentences = [];
     pieces.forEach(function (piece, index) {
-      if (!index || piece.semanticGroupId !== pieces[index - 1].semanticGroupId) sentences.push([]);
+      // Semantic/cue cuts are optional pieces, not hard source sentence boundaries.
+      if (!index || pieces[index - 1].endsSentence) sentences.push([]);
       sentences[sentences.length - 1].push({ id: piece.alias, text: piece.sourceText });
     });
     var maxChars = Math.max(4, Math.floor((Number(opts.maxVisualWidth) || TRANSLATION_DISPLAY_MAX_WIDTH) / 2));
@@ -3345,7 +3346,8 @@
   // 源词 >14 时程序侧兜底拆屏；prompt 强调 sourceFrom/sourceTo 准确性。
   // v15: 语义主路径（semanticOnly）。
   // v16: 提示词要求每屏中文本地闭合；语义路径接可读性合并，合并处补逗号。
-  var BLOCK_CONTRACT_VERSION = "block-v22";
+  // v23: true-source sentence grouping changed; invalidate old fragmented translations.
+  var BLOCK_CONTRACT_VERSION = "block-v23";
 
   var BLOCK_SEGMENT_MAX_GAP_MS = 750;
   var BLOCK_MIN_DISPLAY_MS = 300;
@@ -3579,7 +3581,8 @@
         tokenStart: a.tokenStart,
         tokenEnd: b.tokenEnd,
         sentenceEnd: b.sentenceEnd,
-        originalText: joinDisplayScreens(a.originalText, b.originalText),
+        // Source text is lossless; the translation-only joiner may insert Chinese commas.
+        originalText: joinRestoredWords([a.originalText, b.originalText]),
         translation: mergedText,
         startMs: a.startMs,   // 红线：出现时刻取前屏，绝不前推
         endMs: b.endMs,       // 红线：结束取后屏，绝不越过它
@@ -3672,11 +3675,20 @@
     var units = (screens || []).filter(function (s) { return String(s.text || "").trim(); }).map(function (s) {
       var from = pieces[s.from], to = pieces[s.to];
       if (!from || !to) return null;
+      var span = pieces.slice(s.from, s.to + 1);
+      var lastToken = to.tokens && to.tokens[to.tokens.length - 1];
       return {
         startMs: Number(from.start),
         endMs: Math.max(Number(to.end), Number(from.start)),
         translation: String(s.text),
-        originalText: String(from.content || ""),
+        originalText: joinRestoredWords(span.map(function (piece) { return String(piece.content || ""); })),
+        // Carry the same coverage and hard sentence boundary used by semantic/cache units.
+        tokenStart: from.tokenStart,
+        tokenEnd: to.tokenEnd,
+        srcStart: s.from + 1,
+        srcEnd: s.to + 1,
+        sentenceEnd: to.sentenceEnd === true || !!(lastToken && lastToken.sentenceEnd) ||
+          SENTENCE_FINAL_RE.test(collapseWhitespace(to.content || "")),
       };
     }).filter(Boolean);
     if (!units.length) return [];

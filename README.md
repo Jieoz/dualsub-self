@@ -22,16 +22,31 @@
 
 ## 安装（加载已解压的扩展程序）
 
-当前版本：**v0.11.13**（本分支候选版，尚未发布）。已发布版本仍为 v0.11.12，可从 [GitHub Releases](https://github.com/Jieoz/dualsub-self/releases/tag/v0.11.12) 下载。
+当前版本：**v0.11.13**。从 [GitHub Releases](https://github.com/Jieoz/dualsub-self/releases/tag/v0.11.13) 下载 `dualsub-v0.11.13.zip`，解压后在 `chrome://extensions` 开启开发者模式，选择「加载已解压的扩展程序」。更新时替换同一目录的文件并点击扩展卡片上的「重新加载」，然后刷新视频页面；已有站点配置保留；本版更新缓存契约后旧译文需重翻，会产生正常 API 用量。
 
-本分支候选版：**v0.11.13**（尚未发布）。[计划发布地址](https://github.com/Jieoz/dualsub-self/releases/tag/v0.11.13) 尚未创建；正式安装仍以已发布的 v0.11.12 为准。
+### v0.11.13：播放可靠性与 API 客户端身份
 - 拖动到两个字幕块之间的静音时，优先预取紧接着要播放的块，不再误回到首块。
-- 可读性收尾尊重既有长停顿边界（默认 750ms）：不跨停顿合并短屏，延长显示也不能跳过整个停顿。短缝合并/桥接仍保留。缓存仍保存原始规范化 segments，命中时重新走同一显示管线，无须清空缓存或重翻。
+- 可读性收尾尊重既有长停顿边界（默认 750ms）：不跨停顿合并短屏，延长显示也不能跳过整个停顿。短缝合并/桥接仍保留。缓存仍保存原始规范化 segments，命中时重新走同一显示管线；本版因整句分组修正升级缓存契约，旧译文会重新请求。
 - 等待首译期间禁用时，先清等待守卫和 deadline 再释放本方暂停；暂停所有权绑定真正被暂停的 video 元素。替换 video 时不把旧元素的续播权交给新元素，继续原有等待且不延长 120s 上限；新元素原本暂停则成功或超时后仍保持暂停。
 - 接口客户端身份可选配置 `User-Agent` / `originator`，默认留空；仅对配置的精确 API 地址、本扩展发起的 POST 生效，不改视频网站请求。测试连接与播放请求共用后台传输。新增 `declarativeNetRequestWithHostAccess` 权限；未内置特定接口、模型或密钥。
-- 离线回归：`node test/playback-lifecycle.test.js`（已接入 `test/run-tests.js`，无匹配筛选会报错）；浏览器 replay 增加等待中禁用、替换播放/暂停元素四种场景。模型质量与真实播放延迟另行验证。
+- 修正翻译请求的整句分组：外层 `sentences` 只按真实源句末划分，不再把 cue 或语义规划片段各自冒充一句；内部 piece 仍是可选切口，模型仍可按宽度合法拆成多屏。缓存契约升至 `block-v23`，旧分组产生的译文不再命中，下一次观看会重新翻译。
+- 显示合并保留原文，不再把译文拼接用的中文逗号插入日文原文；共享直翻收尾 API 补齐完整源文跨度、覆盖范围与硬句界信息。后者是共享 API 一致性修复，浏览器当前主链不调用该 API。
+- 离线回归：`node test/playback-lifecycle.test.js`、`node test/readability-quality.test.js`（均接入 `test/run-tests.js`）；生命周期测试无匹配筛选会报错。浏览器 replay 增加等待中禁用、替换播放/暂停元素四种场景。模型质量与真实播放延迟另行验证。
+
+三组旧请求的留存译文经显示层回放仍为 39 屏，短于 1.2 秒的 5 屏、超过每秒 9 等价字符的 1 屏没有变化；这些数字不评价修正请求分组后的新译文。针对首块同一句的实测，新请求由两个伪句组改为一个真句组，当前所选节点一次返回整句一屏，替代此前「这是一滴」与后续内容分开的两屏。此为单一样本结果，不代表所有视频都能减少短屏；真实完整句仍不可强行跨句合并。
+
+### 接口配置与验证范围
+
+- 在视频站点打开扩展弹窗，填写 Base URL、Key、Model，选择与服务一致的 API 协议，然后「测试连接」并「保存」。设置按站点保存，YouTube 与 Netflix 分开配置。
+- 普通 OpenAI 兼容接口不需要客户端身份字段。仅当接口文档明确要求时，展开「接口客户端身份（可选）」填写 `API User-Agent`、`API originator`；两项默认留空，不内置任何特定服务或凭据。
+- 身份规则限定在当前 API 的精确 POST 地址，主机大小写、默认端口和等价路径统一到实际请求地址后隔离；不同身份的同端点请求不串用，完成、取消和断开后清理规则。此权限不用于改动 YouTube / Netflix 的请求。
+- 配置导出默认不含密钥，但保留上述可选身份字段；导入到另一浏览器后需重新填写 Key。
 
 播放时，扩展后台直接请求你为该站点保存的翻译接口。服务器返回 HTTP 401 或 403 时，播放器显示原因并停止发送后续翻译请求。已经加载的原文和已缓存的译文仍可观看。在设置中核对接口地址、密钥和模型权限后点击「保存」即可重试。「测试连接」可直接在弹窗用一条字幕检查当前填写的配置。
+
+本版验证包含英日真实字幕及真实模型响应留存回放、Chrome 121 / 158 状态机回归、解压安装后的 Chat Completions / Responses 请求、取消与恢复，以及原生渲染截图。真实节点安装态已观察首译前暂停、译文到达后续播；本轮分组修正后的单次样本约 10.20 秒出现中文 DOM，此数字不是在线 YouTube 的首屏测速或速度承诺。
+
+**仍待验证：** 在线 YouTube 长视频连续播放未在本机完成验收（取轨曾返回 HTTP 200 空正文）；Netflix 本轮验证为回放，未验证登录态长片。少数短屏和生硬断句仍可能出现，工程回归通过不代表所有语言的翻译质量通过。以下旧版本的速度与质量数字仅对应当时的样本和接口，不应当作当前节点的表现。
 
 v0.11.11 在设置中增加 API 协议选择。填写基础地址时默认沿用 Chat Completions；使用 Responses 服务时请选择 Responses，或填写完整的 `/responses` 地址。插件按本次选择发送请求并读取完成事件。字幕按源轨上的句末和词级时间换屏，遇到无法可靠对齐的中文句间停顿时保留分隔。多语言视频的源轨就绪后即可取用，其他语言可以继续等待。
 
@@ -486,7 +501,7 @@ v0.6.0 的主要变化：
 
 1. **稳定源时间轴**：本地解析 JSON3/VTT，清理滚动 ASR 重叠，并由唯一 canonical tokenizer 保存原文、顺序和 timing。人工轨没有词级 offset 时直接使用 cue/event 时间。
 2. **连续上下文块**：默认按约 30 秒组成 block，首块约 12 秒。
-3. **语义边界**：模型只返回 `semanticCutsAfter`（在哪些 token 之后可以换屏），不得改写原文；程序校验词流不变，超长单元在词法组边界兜底切开。切出来的英文片段（piece）**只是可选切口**，不是翻译单位。
+3. **语义边界**：常规块由模型返回 `semanticCutsAfter`（在哪些 token 之后可以换屏），不得改写原文；程序校验词流不变，超长单元在词法组边界兜底切开。首块跳过边界规划，复用 cue 作为可选 piece，减少一次往返。无论走哪条路径，piece 都**只是可选切口，不是翻译单位或句界**；真实源句末才划分下一步的外层句子。
 4. **整句翻译 + 自选覆盖**：请求按句子分组发送 `{maxChars, sentences:[[{id,text}…]…]}`，模型返回 `{"screens":[{"from","to","text"}]}`——每屏声明自己覆盖的连续 piece，可以合并多个。中文因此在中文自然停顿处换屏，不跟着英文切点劈词，也不必为了每屏闭合而补内容。
 5. **严格验证**（`parseScreenCoverageResponse`）：屏必须首尾相接、恰好覆盖全部 piece 一次；未知 id、缺口、重叠、超 token 上限、跨越原文句末标点一律拒绝，整包重试一次。lenient 运行时只把内容不合格的单屏置空（回退原文），不连坐整个 clip。
 6. **显示管线**（`materializeReadableSemanticUnits`，网络与缓存两条路径共用）：物化时间 → 读不完的相邻屏合并（按 Netflix 简中 9 字/秒）→ 借用后续静音延长 `end`（不越过长停顿和下一屏）→ 去重叠。`startMs` 是红线，任何一步都不前推。最终中文字幕删除 `。`，保留问号、感叹号和必要逗号。
@@ -496,7 +511,7 @@ v0.6.0 的主要变化：
 
 - fallback 原文立即可见；模型失败时不安装半成品。
 - 视频、轨道、源语言、API、模型或配置变化都会递增 generation 并取消旧身份请求；迟到结果不能写 DOM、状态或缓存。
-- 翻译缓存使用 `dsc-v90 | block-v21`，身份绑定 endpoint、模型、目标语言、system prompt、源块指纹和时间范围。缓存只保存规范化 segments，读取时走与网络路径相同的显示管线重新物化并再次验证。
+- 翻译缓存使用 `dsc-v90 | block-v23`，身份绑定 endpoint、模型、目标语言、system prompt、源块指纹和时间范围。缓存只保存规范化 segments，读取时走与网络路径相同的显示管线重新物化并再次验证。
 - 播放预取、seek 与完整 SRT 使用同一个 keyed in-flight Promise；同一 block 不会因前后台竞争重复请求。取消完整 SRT 只停止该等待者和后续批次，不 abort 可能被前台共享的请求。
 - 全局自适应并发 gate 对 429/超时降并发，成功后缓慢恢复；失败 clip 使用有界指数退避。
 
@@ -512,7 +527,8 @@ popup 可在明确确认费用后准备全轨。只有所有 block 都完成时�
 manifest.json   扩展声明（MV3）
 main.js         world: MAIN —— 访问页面 #movie_player，抓字幕轨道
 core.js         纯逻辑（解析/清洗/canonical 时间轴/语义边界/整句翻译协议/显示管线/SRT），无浏览器依赖，可 Node 单测
-isolated.js     world: ISOLATED —— 拉字幕、调翻译 API、预取+全局并发 gate+缓存、渲染叠加层、读写 storage、与 popup 通信
+background.js   扩展后台翻译请求、请求来源校验、可选 API 身份规则与清理
+isolated.js     world: ISOLATED —— 拉字幕、编排翻译/预取+全局并发 gate+缓存、渲染叠加层、读写 storage、与 popup 通信
 popup.html/js   设置 UI（直接从 storage 读配置回显，引入 core.js 复用默认配置/颜色校验）
 icons/          占位图标
 test/           离线测试（node 直接跑）
@@ -527,7 +543,7 @@ test/           离线测试（node 直接跑）
 ## 安全说明（请务必阅读）
 
 - 你的 **API Key 只存在你本地浏览器的 `chrome.storage.local`**，不会上传到任何第三方服务器。
-- 翻译请求**只发往你自己填写的 API Base URL**，不发往其它任何端点。扩展全部对外请求只有两类：① 拉取当前 YouTube 视频的字幕轨道（YouTube 自身的 URL）；② 把字幕发往你配置的翻译 API。**无任何遥测 / 埋点 / 数据上报**（源码可审计，全文仅两处 `fetch`）。
+- 翻译请求**只发往你自己填写的 API Base URL**，不发往其它任何端点。扩展对外请求分两类：① 拉取当前视频的字幕轨道（仅站点适配器允许的字幕来源）；② 把字幕发往你配置的翻译 API。**无遥测 / 埋点 / 数据上报**，取轨和翻译传输源码均可审计。
 - 为了让扩展能直连你填写的**任意** API 端点（地址运行时才知道），manifest 申请了 `<all_urls>` 的 `host_permissions`。这是实现"自带翻译 API"所必需的——但请知悉：技术上扩展因此具备访问任意站点的能力。**本扩展只在你触发翻译/测试时向你配置的端点发请求，源码开放可自行审计。** 如需更克制的权限模型，见 `FEEDBACK_TO_UPSTREAM.md` 中的备选方案。
 - 不要把真实 key 提交进 git（`.gitignore` 已排除常见密钥文件）。
 
@@ -541,7 +557,7 @@ test/           离线测试（node 直接跑）
 - **Block 失败关闭**：segment 覆盖缺失、重复、越界、错序、空译文、不可切超宽词组或过密字幕屏都不接受；该 block 保持原文显示并按统一退避重试。
 - `resegmentCues` 的滚动重叠去重是**词级**比对，对英文等空格分词语言效果好；对中日韩等无空格语言，ASR 重叠本就少见，按整条事件处理。
 - 持久缓存按 `videoId+轨道+语言+模型+clip起点` 为 key；切换模型/译文语言会按新 key 重翻（旧缓存自然不命中，并按 LRU 逐步淘汰）。
-- 当前只支持 OpenAI 兼容的 `/chat/completions` 接口。
+- 当前支持 OpenAI 兼容的 Chat Completions（`/chat/completions`）和 Responses（`/responses`）HTTP 接口；Responses 会读取 SSE 完成事件。接口需开放对应模型与协议权限，不提供 WebSocket 传输。
 
 ---
 
@@ -553,6 +569,12 @@ node --check core.js && node --check main.js && node --check isolated.js && node
 
 # 离线逻辑测试（解析 / 清洗 / block 协议 / 时间映射 / 缓存）
 node test/run-tests.js
+node test/worker.test.js
+node test/transport-identity.test.js
+node test/transport-alias.test.js
+node test/readability-quality.test.js
+node test/sentence-grouping.test.js
+node test/deadline-extra.test.js
 
 # canonical/旧兼容 helper 对抗语料
 node test/run-semantic-corpus.js
