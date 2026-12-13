@@ -35,6 +35,12 @@ jobs:
           node --check test/check-silent-catch.js
           node --check test/run-semantic-corpus.js
           node --check test/run-real-semantic-corpus.js
+          node --check test/readability-quality.test.js
+          node --check test/sentence-grouping.test.js
+          node --check test/playback-lifecycle.test.js
+          node --check test/transport-identity.test.js
+          node --check test/transport-alias.test.js
+          node --check test/transport-config.test.js
       - name: Silent fail-soft catch gate
         run: |
           node test/check-silent-catch.test.js
@@ -43,6 +49,11 @@ jobs:
         run: |
           node test/run-tests.js
           node test/worker.test.js
+          node test/transport-identity.test.js
+          node test/transport-alias.test.js
+          node test/readability-quality.test.js
+          node test/sentence-grouping.test.js
+          node test/deadline-extra.test.js
       - name: Semantic adversarial corpus
         run: node test/run-semantic-corpus.js
       - name: Offline structural E2E

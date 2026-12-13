@@ -1840,6 +1840,8 @@
     apiBaseUrl: "",
     apiMode: "auto", // Base URL 默认 Chat；完整接口地址按路径识别。
     apiKey: "",
+    apiUserAgent: "", // 可选客户端身份；仅发送到所选翻译接口，不影响网页。
+    apiOriginator: "",
     apiModel: "gpt-4o-mini",
     sourceLang: "auto", // auto = 使用 manifest 候选顺序；显式值按 languageCode 选择
     targetLang: "zh-Hans",
@@ -3160,7 +3162,8 @@
     if (!pieces.length) return [];
     var sentences = [];
     pieces.forEach(function (piece, index) {
-      if (!index || piece.semanticGroupId !== pieces[index - 1].semanticGroupId) sentences.push([]);
+      // Semantic/cue cuts are optional pieces, not hard source sentence boundaries.
+      if (!index || pieces[index - 1].endsSentence) sentences.push([]);
       sentences[sentences.length - 1].push({ id: piece.alias, text: piece.sourceText });
     });
     var maxChars = Math.max(4, Math.floor((Number(opts.maxVisualWidth) || TRANSLATION_DISPLAY_MAX_WIDTH) / 2));
@@ -3343,7 +3346,8 @@
   // 源词 >14 时程序侧兜底拆屏；prompt 强调 sourceFrom/sourceTo 准确性。
   // v15: 语义主路径（semanticOnly）。
   // v16: 提示词要求每屏中文本地闭合；语义路径接可读性合并，合并处补逗号。
-  var BLOCK_CONTRACT_VERSION = "block-v22";
+  // v23: true-source sentence grouping changed; invalidate old fragmented translations.
+  var BLOCK_CONTRACT_VERSION = "block-v23";
 
   var BLOCK_SEGMENT_MAX_GAP_MS = 750;
   var BLOCK_MIN_DISPLAY_MS = 300;
@@ -3487,7 +3491,7 @@
     // 桥接只处理借完静音后仍剩下的句间短缝（语义重组的屏界 ≠ 源 cue 界）。
     return enforceDisplayMonotonicity(
       bridgeDisplayGaps(
-        extendIntoSilence(mergeUnreadableUnits(units, { maxVisualWidth: opts.maxVisualWidth }), pauses,
+        extendIntoSilence(mergeUnreadableUnits(units, { maxVisualWidth: opts.maxVisualWidth, pauses: pauses }), pauses,
           { blockEndMs: Number(lastCue && lastCue.end) || 0 }),
         { blockEndMs: Number(lastCue && lastCue.end) || 0 }),
       Math.max(1, Math.floor(Number(opts.minDisplayMs) || BLOCK_MIN_DISPLAY_MS)));
@@ -3558,6 +3562,9 @@
     // 原文句末判据与整句协议的硬约束同口径（SENTENCE_FINAL_RE），不把两句焊进一屏。
     function mergePair(a, b) {
       if ((b.pauseGroupId || 0) !== (a.pauseGroupId || 0)) return null; // 不跨长停顿（真实静音边界）
+      // Canonical/cache units do not carry pauseGroupId. Consult the real source gaps too,
+      // otherwise merging a short screen with its neighbour consumes the whole silence.
+      if ((opts.pauses || []).some(function (pause) { return a.endMs < pause[1] && b.startMs > pause[0]; })) return null;
       if (a.sentenceEnd || endsWithSentenceFinal(a.translation)) return null;
       // 原文前屏已是句末时，只允许并入同样完整的下一句（「I don't know. | Doesn't matter.」
       // → 「我不知道，无所谓」），不许把上一句的尾巴和下一句的半句拼进一屏（ds-40-v18 第 18 屏）。
@@ -3574,7 +3581,8 @@
         tokenStart: a.tokenStart,
         tokenEnd: b.tokenEnd,
         sentenceEnd: b.sentenceEnd,
-        originalText: joinDisplayScreens(a.originalText, b.originalText),
+        // Source text is lossless; the translation-only joiner may insert Chinese commas.
+        originalText: joinRestoredWords([a.originalText, b.originalText]),
         translation: mergedText,
         startMs: a.startMs,   // 红线：出现时刻取前屏，绝不前推
         endMs: b.endMs,       // 红线：结束取后屏，绝不越过它
@@ -3639,6 +3647,11 @@
         : (Number(opts.blockEndMs) > 0 ? Math.min(unit.startMs + needed, Number(opts.blockEndMs))
                                        : unit.startMs + needed);
       var wanted = Math.min(unit.startMs + needed, ceiling);
+      // Stop at the first silence boundary crossed, not only when the target lies inside it.
+      // A long line can otherwise jump over the entire pause and land on the next screen.
+      (pauses || []).forEach(function (pause) {
+        if (pause[0] >= unit.endMs && pause[0] < wanted) wanted = pause[0];
+      });
       // 红线：不得把 end 推进长停顿（静音处不显示字幕）。
       var endMs = Math.round(clampToPauseSide(pauses || [], wanted, false));
       if (!(endMs > unit.endMs)) return unit;
@@ -3662,11 +3675,20 @@
     var units = (screens || []).filter(function (s) { return String(s.text || "").trim(); }).map(function (s) {
       var from = pieces[s.from], to = pieces[s.to];
       if (!from || !to) return null;
+      var span = pieces.slice(s.from, s.to + 1);
+      var lastToken = to.tokens && to.tokens[to.tokens.length - 1];
       return {
         startMs: Number(from.start),
         endMs: Math.max(Number(to.end), Number(from.start)),
         translation: String(s.text),
-        originalText: String(from.content || ""),
+        originalText: joinRestoredWords(span.map(function (piece) { return String(piece.content || ""); })),
+        // Carry the same coverage and hard sentence boundary used by semantic/cache units.
+        tokenStart: from.tokenStart,
+        tokenEnd: to.tokenEnd,
+        srcStart: s.from + 1,
+        srcEnd: s.to + 1,
+        sentenceEnd: to.sentenceEnd === true || !!(lastToken && lastToken.sentenceEnd) ||
+          SENTENCE_FINAL_RE.test(collapseWhitespace(to.content || "")),
       };
     }).filter(Boolean);
     if (!units.length) return [];
@@ -3676,7 +3698,7 @@
     var blockEndMs = cues.length ? cues[cues.length - 1].end : 0;
     return enforceDisplayMonotonicity(
       bridgeDisplayGaps(
-        extendIntoSilence(mergeUnreadableUnits(units, { maxVisualWidth: opts.maxVisualWidth }), pauses, { blockEndMs: blockEndMs }),
+        extendIntoSilence(mergeUnreadableUnits(units, { maxVisualWidth: opts.maxVisualWidth, pauses: pauses }), pauses, { blockEndMs: blockEndMs }),
         { blockEndMs: blockEndMs }),
       Math.max(1, Math.floor(Number(opts.minDisplayMs) || BLOCK_MIN_DISPLAY_MS)));
   }

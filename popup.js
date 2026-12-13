@@ -18,7 +18,7 @@
   var DEFAULT_CONFIG = Core.DEFAULT_CONFIG || {};
 
   // 表单字段 id 列表（与 DEFAULT_CONFIG 对应）
-  var TEXT_FIELDS = ["apiBaseUrl", "apiKey", "apiModel", "targetLang", "fontFamily"];
+  var TEXT_FIELDS = ["apiBaseUrl", "apiKey", "apiModel", "apiUserAgent", "apiOriginator", "targetLang", "fontFamily"];
   var NUM_FIELDS = ["fontSize", "bottomOffset", "tailTrimMs"];
   var COLOR_FIELDS = ["fontColor", "transColor", "strokeColor"];
   var BOOL_FIELDS = ["enabled", "background", "transOnTop", "showOriginal", "showLoading", "waitForFirstTranslation"];
@@ -220,7 +220,7 @@
   function readForm() {
     var c = {};
     TEXT_FIELDS.forEach(function (id) {
-      if ($(id)) c[id] = $(id).value.trim();
+      if ($(id)) c[id] = /^(apiUserAgent|apiOriginator)$/.test(id) ? $(id).value : $(id).value.trim();
     });
     // 颜色：空值/非法值丢弃回落默认，绝不把空串存进配置
     COLOR_FIELDS.forEach(function (id) {
@@ -275,6 +275,32 @@
   }
 
   /* ---------------- 事件 ---------------- */
+  // Same background transport and scoped identity rules as content requests.
+  function popupTranslationFetch(cfg, signal) {
+    return function (endpoint, options) {
+      var requestSignal = options.signal || signal;
+      return new Promise(function (resolve, reject) {
+        var port = chrome.runtime.connect({name: "dualsub-popup-translation"});
+        var done = false;
+        function finish(error, response) {
+          if (done) return;
+          done = true;
+          if (requestSignal) requestSignal.removeEventListener("abort", cancel);
+          port.disconnect();
+          if (error) reject(error); else resolve(response);
+        }
+        function cancel() { finish(new Error("请求已取消")); }
+        if (requestSignal) { if (requestSignal.aborted) { cancel(); return; } requestSignal.addEventListener("abort", cancel, {once:true}); }
+        port.onDisconnect.addListener(function () { finish(new Error("翻译连接已关闭")); });
+        port.onMessage.addListener(function (message) {
+          if (message.error) { finish(new Error(message.error)); return; }
+          finish(null, new Response(message.text || "", {status:message.status,headers:{"Content-Type":message.type || "application/json"}}));
+        });
+        port.postMessage({origin:currentOrigin,config:cfg,endpoint:endpoint,body:options.body});
+      });
+    };
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     init();
 
@@ -306,10 +332,14 @@
       }
       setStatus("测试中…", "");
       var resp;
+      var controller = new AbortController();
+      var cancelTest = function () { controller.abort(); };
+      window.addEventListener("pagehide", cancelTest, {once:true});
       try {
         var usageResult;
         var result = await Core.translateContextBlock(Object.assign({}, cfg, {
           cues: [{start: 0, end: 3200, content: "In a vacuum, the splash disappears."}],
+          signal: controller.signal, fetchImpl: popupTranslationFetch(cfg, controller.signal),
           bypassBoundary: true, onUsage: function (usage) { usageResult = usage; }
         }));
         var sample = result.units.map(function (unit) { return unit.translation; }).join(" ");
@@ -317,6 +347,8 @@
       } catch (error) {
         setStatus("连接失败：" + error.message, "err");
         return;
+      } finally {
+        window.removeEventListener("pagehide", cancelTest);
       }
       if (resp.ok) {
         var usage = resp.usage || {};
