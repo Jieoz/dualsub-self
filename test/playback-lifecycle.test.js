@@ -1,0 +1,166 @@
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const root = process.env.DUALSUB_PLAYBACK_REPO || path.join(__dirname, "..");
+const source = fs.readFileSync(path.join(root, "isolated.js"), "utf8");
+const Core = require(path.join(root, "core.js"));
+function productionFunction(name, next) {
+  const start = source.indexOf("  function " + name + "(");
+  const end = source.indexOf("  " + next, start + 1);
+  assert.ok(start >= 0 && end > start, "production anchors drifted: " + name);
+  return source.slice(start, end);
+}
+function seekGap() {
+  const clips = Array.from({length: 8}, (_, index) => ({index, startMs:index * 20000, endMs:index * 20000 + 5000}));
+  const state = {clips, segmentationMode:"block", lastPrefetchMs:-1e9, timelineEpoch:1, requestGeneration:1};
+  const calls = [], timers = [];
+  const context = vm.createContext({Core, state, config:{enabled:true}, currentClipLatencyMs:()=>20000,
+    translateClip:(idx, priority)=>calls.push({idx, priority}), setTimeout:fn=>timers.push(fn)});
+  vm.runInContext(productionFunction("clipIdxAtIn", "async function readVerifiedClipCache") +
+    productionFunction("clipIdxAt", "/**") + productionFunction("prefetchAround", "function getBackoff"), context);
+  for (const [ms, expected] of [[0,0], [41000,2], [95000,5], [145000,7], [200000,7]]) {
+    calls.length = 0; timers.length = 0;
+    context.prefetchAround(ms, true);
+    assert.equal(calls[0].idx, expected, "seek at " + ms + "ms must prioritize the current/upcoming clip, not restart from clip zero");
+    assert.equal(calls[0].priority, 100);
+    timers.forEach(fn=>fn());
+    assert.ok(calls.every(c=>c.idx >= expected), "seek wasted prefetch on earlier clips");
+  }
+}
+async function preserveSilence() {
+  const cues = [{start:0, end:400, content:"look here"}, {start:2400, end:5400, content:"the light turns blue"}];
+  const translations = ["请看这里", "灯光会变成蓝色"];
+  const segments = translations.map((translation, i)=>({segmentId:"b" + i, tokenStart:i ? 2 : 0, tokenEnd:i ? 6 : 2, translation}));
+  function check(units, label) {
+    assert.equal(units.length, 2, label + ": readability merge swallowed a real 2s source pause");
+    assert.deepEqual(units.map(u=>u.translation), translations, label + ": changed text or sentence order");
+    assert.deepEqual(units.map(u=>[u.startMs,u.endMs]), [[0,400],[2400,5400]], label + ": subtitle displayed in source silence");
+  }
+  check(Core.materializeReadableSemanticUnits(segments, cues), "semantic playback");
+  check(Core.finalizeSentenceScreens(translations.map((text,i)=>({from:i,to:i,text})), cues), "shared direct-screen consumer");
+  // Capture the real normalized cache payload through production translation with fake transport only.
+  let requests = 0;
+  const fresh = await Core.translateContextBlock({cues, bypassBoundary:true,
+    apiBaseUrl:"https://fixture.invalid/v1", apiModel:"offline", maxVisualWidth:48,
+    fetchImpl:async()=>{ requests++; return {ok:true, json:async()=>({choices:[{message:{content:JSON.stringify({screens:translations.map((text,i)=>({from:"u"+i,to:"u"+i,text}))})}}]})}; }});
+  assert.equal(requests, 1, "valid synthetic response should not retry");
+  check(fresh.units, "fresh translation");
+  check(Core.materializeReadableSemanticUnits(JSON.parse(JSON.stringify(fresh.segments)), cues, {requireIntegrity:true}), "cache replay");
+  // If borrowing would jump completely over a pause, clamp at its near side too.
+  const long = [{...segments[0],translation:"请仔细观察这道蓝色灯光接下来会发生怎样令人意外的变化过程"}, {...segments[1],translation:"亮了"}];
+  const longUnits = Core.materializeReadableSemanticUnits(long, cues, {maxVisualWidth:32});
+  assert.equal(longUnits.length, 2, "wide text must not merge across silence");
+  assert.equal(longUnits[0].endMs, 400, "readability extension jumped over the full pause");
+  // A small acoustic gap can still be borrowed/bridged; do not disable readability repair.
+  const near = [cues[0], {...cues[1], start:500, end:3500}];
+  const joined = Core.materializeReadableSemanticUnits(segments, near);
+  assert.equal(joined.length, 1, "short-gap readability merge must remain available");
+  assert.equal(joined[0].translation, "请看这里，灯光会变成蓝色");
+  assert.deepEqual([joined[0].tokenStart, joined[0].tokenEnd, joined[0].startMs, joined[0].endMs], [0,6,0,3500]);
+  // Backward merge is subject to the same real pause boundary.
+  const reverse = [{start:0,end:3000,content:"look here"}, {start:5000,end:6000,content:"the light turns blue"}];
+  const reverseSegments = [segments[0], {...segments[1],translation:"灯光现在慢慢变成了蓝色"}];
+  const backward = Core.materializeReadableSemanticUnits(reverseSegments, reverse);
+  assert.equal(backward.length, 2, "backward readability merge consumed source silence");
+  assert.deepEqual(backward.map(u=>[u.tokenStart,u.tokenEnd,u.startMs,u.endMs]), [[0,2,0,3000],[2,6,5000,6000]]);
+}
+function waitFixture(initialPaused = false) {
+  let now = 1, id = 0, current;
+  const timers = new Map();
+  function video(paused) {
+    const target = new EventTarget();
+    Object.assign(target, {paused, plays:0, pauses:0,
+      play() { this.plays++; this.paused=false; this.dispatchEvent(new Event("play")); this.dispatchEvent(new Event("playing")); return Promise.resolve(); },
+      pause() { this.pauses++; this.paused=true; this.dispatchEvent(new Event("pause")); }});
+    return target;
+  }
+  const old = video(initialPaused); current = old;
+  const state = {waitPausedByUs:false, waitPausedAt:null, waitTimer:null, firstClipReady:false,
+    clipUnits:[], clips:[{}], clipState:["pending"], renderUnits:[], renderer:{dataset:{}}, listeners:[], videoEl:old};
+  const config = {enabled:true, waitForFirstTranslation:true, apiBaseUrl:"fixture", apiModel:"fixture", apiKey:"synthetic"};
+  let cleared = 0, restored = 0, syncs = 0;
+  const context = vm.createContext({state,config,console,Date:{now:()=>now},FIRST_WAIT_HARD_CAP_MS:30000,
+    setTimeout:(fn,ms)=>{timers.set(++id,{fn,ms,due:now+ms,interval:false});return id;},
+    setInterval:(fn,ms)=>{timers.set(++id,{fn,ms,due:now+ms,interval:true});return id;},
+    clearTimeout:k=>timers.delete(k), clearInterval:k=>timers.delete(k),
+    videoEl:()=>current, getBackoff:()=>({stopped:false}), setRendererText(){}, requestRender(){}, rebuildRenderTimeline(){}, onRenderTick(){},
+    stopRenderLoop(){},stopPrefetchLoop(){},stopRetryScheduler(){},clearTrackRetryTimer(){},
+    clearRenderer(){cleared++;state.renderer=null;},restoreNativeCaptions(){restored++;},
+    document:new EventTarget(),syncLoops(){syncs++;},onSeeking(){},onSeeked(){}});
+  vm.runInContext(productionFunction("clearWaitTimer", "function prefetchAround") +
+    productionFunction("addListener", "/**") + productionFunction("teardownRuntime", "/* =====================================================") +
+    productionFunction("bindVideo", "function onSeeking"), context);
+  context.bindVideo();
+  function advance(ms) {
+    const end = now + ms;
+    for (;;) {
+      const next = [...timers].filter(([,t])=>t.due <= end).sort((a,b)=>a[1].due-b[1].due)[0];
+      if (!next) break;
+      const [key,t] = next; now=t.due;
+      if (t.interval) t.due+=t.ms; else timers.delete(key);
+      t.fn();
+    }
+    now=end;
+  }
+  return {state,config,context,old,timers,advance,counts:()=>({cleared,restored,syncs}),
+    replace(paused){current=video(paused);return current;}};
+}
+function disableWaiting() {
+  for (const initialPaused of [false,true]) {
+    const f = waitFixture(initialPaused); f.context.maybePauseForFirstTranslation(0);
+    assert.equal(f.old.paused,true); assert.ok(f.state.waitTimer);
+    const queuedGuard = [...f.timers.values()].find(t=>t.interval).fn;
+    f.config.enabled=false; f.context.teardownRuntime(true);
+    assert.equal(f.old.paused,initialPaused,"disable changed user pause or failed to resume owned video");
+    assert.equal(f.old.plays,initialPaused?0:1);
+    assert.equal(f.timers.size,0,"disable leaked wait guard/deadline");
+    assert.equal(f.state.waitPausedAt,null); assert.equal(f.state.waitPausedByUs,false);
+    assert.equal(f.state.waitPausedVideo,null);
+    const syncs=f.counts().syncs; f.old.dispatchEvent(new Event("playing"));
+    assert.equal(f.counts().syncs,syncs,"teardown retained media event listeners");
+    queuedGuard(); f.advance(125000);
+    assert.equal(f.old.paused,initialPaused,"stale guard captured disabled playback");
+    assert.equal(f.counts().cleared,1); assert.equal(f.counts().restored,1);
+  }
+}
+function replacementWaiting() {
+  for (const replacementPaused of [false,true]) for (const outcome of ["success","timeout"]) {
+    const f = waitFixture(); f.context.maybePauseForFirstTranslation(0); f.advance(1000);
+    const entered=f.state.waitPausedAt, replacement=f.replace(replacementPaused);
+    f.context.bindVideo();
+    assert.equal(replacement.plays,0,"replacement inherited old video pause ownership");
+    assert.equal(replacement.paused,true,"replacement playing video escaped initial wait");
+    assert.equal(f.state.waitPausedAt,entered,"element replacement renewed the wait cap");
+    assert.ok(f.state.waitTimer && f.state.waitPauseHoldTimer,"replacement lost waiting guard/deadline");
+    if (outcome==="success") {
+      f.state.clipUnits=[[{translation:"已完成"}]]; f.context.maybeResumeAfterFirstTranslation(0);
+    } else f.advance(124000);
+    assert.equal(replacement.paused,replacementPaused,"release ignored replacement initial pause intent");
+    assert.equal(replacement.plays,replacementPaused?0:1);
+    assert.equal(f.state.waitPausedByUs,false); assert.equal(f.state.waitPausedVideo,null);
+    assert.equal(f.timers.size,0,"replacement release leaked guard/deadline");
+    replacement.play(); f.advance(500);
+    assert.equal(replacement.paused,false,"completed replacement wait recaptured user play");
+  }
+  // A completion arriving before bindVideo must also never play the newly queried element.
+  const f=waitFixture(); f.context.maybePauseForFirstTranslation(0);
+  const replacement=f.replace(true); f.state.clipUnits=[[{translation:"已完成"}]];
+  f.context.maybeResumeAfterFirstTranslation(0);
+  assert.equal(replacement.plays,0,"success resumed a different element than the paused owner");
+}
+async function verify(only) {
+  const cases = [["seek in source silence prioritizes upcoming clip", seekGap], ["readability preserves real source silence on fresh/cache/shared paths", preserveSilence],
+    ["disable waiting removes guard and releases only owned playback", disableWaiting],
+    ["replacement waiting binds pause ownership to the actual video", replacementWaiting]];
+  let total = 0;
+  for (const [name, run] of cases) {
+    if (only && !name.includes(only)) continue;
+    await run(); total++; console.log("PASS playback: " + name);
+  }
+  assert.ok(total > 0, "no playback lifecycle case matched: " + only);
+  return total;
+}
+module.exports = verify;
+if (require.main === module) verify(process.argv[2]).then(n=>console.log("playback lifecycle: " + n + " passed"), e=>{console.error(e);process.exitCode=1;});

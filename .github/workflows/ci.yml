@@ -43,6 +43,8 @@ jobs:
         run: |
           node test/run-tests.js
           node test/worker.test.js
+          node test/transport-identity.test.js
+          node test/transport-alias.test.js
       - name: Semantic adversarial corpus
         run: node test/run-semantic-corpus.js
       - name: Offline structural E2E

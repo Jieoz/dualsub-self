@@ -177,6 +177,16 @@
           <input type="password" id="apiKey" placeholder="sk-..." />
           <label for="apiModel">模型</label>
           <input type="text" id="apiModel" placeholder="gpt-4o-mini" />
+          <details>
+            <summary>接口客户端身份（可选）</summary>
+            <div class="body">
+              <label for="apiUserAgent">API User-Agent</label>
+              <input type="text" id="apiUserAgent" maxlength="256" placeholder="留空使用浏览器默认身份" />
+              <label for="apiOriginator">API originator</label>
+              <input type="text" id="apiOriginator" maxlength="256" placeholder="仅在接口明确要求时填写" />
+              <p class="hint">仅修改当前 API 精确地址的扩展 POST 请求；不修改视频网站请求。仅支持可打印 ASCII，留空不设置自定义身份。</p>
+            </div>
+          </details>
           <button id="testBtn" class="secondary">测试连接</button>
           <div class="hint">密钥仅存本地 chrome.storage，只发往你填写的端点。</div>
           <div id="playbackStatus" class="hint"></div>

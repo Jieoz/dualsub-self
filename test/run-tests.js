@@ -5169,6 +5169,9 @@ test("buildSrt：兼容 isolated.js 的 start/end 命名", () => {
   });
 
   await require("./viewing.test.js")();
+  require("./transport-config.test.js");
+  passed++;
+  passed += await require("./playback-lifecycle.test.js")();
   await Promise.all(pendingTests);
   const waitLifecycle = require("./wait-lifecycle.test.js");
   passed += waitLifecycle.total - waitLifecycle.failed;

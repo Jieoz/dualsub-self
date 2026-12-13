@@ -15,8 +15,8 @@ window.__report={scenario,startedAt:performance.now(),events:[],paints:[],pauseC
 const report=window.__report;const nativeWarn=console.warn.bind(console);console.warn=(...args)=>{report.warnings.push(args.map(x=>String(x&&x.message||x)).join(' '));nativeWarn(...args)};const v=document.querySelector('video');let now=.2,paused=false;
 Object.defineProperty(v,'currentTime',{get(){return now},set(x){now=Number(x)||0;report.events.push({type:'seek',at:now,t:performance.now()-report.startedAt})}});
 Object.defineProperty(v,'paused',{get(){return paused}});
-if(scenario.startsWith('wait-paused-'))paused=true;
-v.pause=()=>{paused=true;report.pauseCalls++;if(!report.firstPauseAt)report.firstPauseAt=performance.now()-report.startedAt;};v.play=()=>{paused=false;report.playCalls++;report.lastPlayAt=performance.now()-report.startedAt;return Promise.resolve();};
+if(scenario.startsWith('wait-paused-')||scenario==='wait-disable-paused')paused=true;
+v.pause=()=>{paused=true;report.pauseCalls++;if(!report.firstPauseAt)report.firstPauseAt=performance.now()-report.startedAt;v.dispatchEvent(new Event('pause'));};v.play=()=>{paused=false;report.playCalls++;report.lastPlayAt=performance.now()-report.startedAt;v.dispatchEvent(new Event('play'));v.dispatchEvent(new Event('playing'));return Promise.resolve();};
 setInterval(()=>{if(!paused)now+=.1;v.dispatchEvent(new Event('timeupdate'))},100);
 addEventListener('error',e=>report.errors.push(String(e.error||e.message)));addEventListener('unhandledrejection',e=>report.errors.push('rejection:'+String(e.reason)));
 // Netflix 回放时钟从 0.5s 起走：首句 cue 窗口是 [300ms,900ms)。新版 Chrome 解析
@@ -84,7 +84,7 @@ function capturePaint(sampleType){const o=document.querySelector('.dualsub-orig'
    return;
   }
   history.replaceState(null,'','/watch?scenario='+scenario+'&v='+videoId);const params=new URLSearchParams({v:videoId,lang:'en',kind:'asr',pot:'signed',fixture});dispatchEvent(new CustomEvent('__dualsub_rpc_8f3ad7c1b2e94__',{detail:{sender:'main',receiver:'isolated',subject:'update-manifest',content:{site:'youtube',videoId,files:[{code:'en-asr',languageCode:'en',kind:'asr',url:'https://www.youtube.com/api/timedtext?'+params}]}}}))}
- window.installWaitLifecycleFixture(Core,scenario,v,report);
+ window.installWaitLifecycleFixture(Core,scenario,v,report,msg=>new Promise(resolve=>runtimeListener(msg,null,resolve)));
  const s=document.createElement('script');s.src='/isolated.js';s.onload=()=>{setTimeout(()=>sendManifest('fixture-video',scenario==='track-switch-race'?'slowA':'1'),20);if(scenario==='track-switch-race')setTimeout(()=>sendManifest('fixture-video','fastB'),140);if(scenario==='block-cache'){setTimeout(()=>sendManifest('fixture-other'),850);setTimeout(()=>sendManifest('fixture-video'),1450)}
 // spa-switch-stale：只改 URL、**不发新 manifest**，复现真实 SPA 换片窗口。
 // 生产里 manifest 由 main.js 3 秒轮询产出且要过四道关，慢时远超一轮；这段窗口

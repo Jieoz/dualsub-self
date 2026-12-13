@@ -41,7 +41,7 @@ const CRITICAL_CONTROLS = ["enabled", "apiBaseUrl", "apiKey", "apiModel", "fontS
 
 // 折叠区内的控件：不要求首屏可见，但展开后必须存在且可点击（有非零尺寸）。
 // 新增导出按钮时如果忘了接线或被 CSS 藏掉，这里会红。
-const COLLAPSED_SECTION_CONTROLS = ["exportSrtBtn", "exportProgressSrtBtn", "srtMode"];
+const COLLAPSED_SECTION_CONTROLS = ["exportSrtBtn", "exportProgressSrtBtn", "srtMode", "apiUserAgent", "apiOriginator"];
 
 class CDP {
   constructor(ws) {

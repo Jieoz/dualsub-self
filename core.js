@@ -1840,6 +1840,8 @@
     apiBaseUrl: "",
     apiMode: "auto", // Base URL 默认 Chat；完整接口地址按路径识别。
     apiKey: "",
+    apiUserAgent: "", // 可选客户端身份；仅发送到所选翻译接口，不影响网页。
+    apiOriginator: "",
     apiModel: "gpt-4o-mini",
     sourceLang: "auto", // auto = 使用 manifest 候选顺序；显式值按 languageCode 选择
     targetLang: "zh-Hans",
@@ -3487,7 +3489,7 @@
     // 桥接只处理借完静音后仍剩下的句间短缝（语义重组的屏界 ≠ 源 cue 界）。
     return enforceDisplayMonotonicity(
       bridgeDisplayGaps(
-        extendIntoSilence(mergeUnreadableUnits(units, { maxVisualWidth: opts.maxVisualWidth }), pauses,
+        extendIntoSilence(mergeUnreadableUnits(units, { maxVisualWidth: opts.maxVisualWidth, pauses: pauses }), pauses,
           { blockEndMs: Number(lastCue && lastCue.end) || 0 }),
         { blockEndMs: Number(lastCue && lastCue.end) || 0 }),
       Math.max(1, Math.floor(Number(opts.minDisplayMs) || BLOCK_MIN_DISPLAY_MS)));
@@ -3558,6 +3560,9 @@
     // 原文句末判据与整句协议的硬约束同口径（SENTENCE_FINAL_RE），不把两句焊进一屏。
     function mergePair(a, b) {
       if ((b.pauseGroupId || 0) !== (a.pauseGroupId || 0)) return null; // 不跨长停顿（真实静音边界）
+      // Canonical/cache units do not carry pauseGroupId. Consult the real source gaps too,
+      // otherwise merging a short screen with its neighbour consumes the whole silence.
+      if ((opts.pauses || []).some(function (pause) { return a.endMs < pause[1] && b.startMs > pause[0]; })) return null;
       if (a.sentenceEnd || endsWithSentenceFinal(a.translation)) return null;
       // 原文前屏已是句末时，只允许并入同样完整的下一句（「I don't know. | Doesn't matter.」
       // → 「我不知道，无所谓」），不许把上一句的尾巴和下一句的半句拼进一屏（ds-40-v18 第 18 屏）。
@@ -3639,6 +3644,11 @@
         : (Number(opts.blockEndMs) > 0 ? Math.min(unit.startMs + needed, Number(opts.blockEndMs))
                                        : unit.startMs + needed);
       var wanted = Math.min(unit.startMs + needed, ceiling);
+      // Stop at the first silence boundary crossed, not only when the target lies inside it.
+      // A long line can otherwise jump over the entire pause and land on the next screen.
+      (pauses || []).forEach(function (pause) {
+        if (pause[0] >= unit.endMs && pause[0] < wanted) wanted = pause[0];
+      });
       // 红线：不得把 end 推进长停顿（静音处不显示字幕）。
       var endMs = Math.round(clampToPauseSide(pauses || [], wanted, false));
       if (!(endMs > unit.endMs)) return unit;
@@ -3676,7 +3686,7 @@
     var blockEndMs = cues.length ? cues[cues.length - 1].end : 0;
     return enforceDisplayMonotonicity(
       bridgeDisplayGaps(
-        extendIntoSilence(mergeUnreadableUnits(units, { maxVisualWidth: opts.maxVisualWidth }), pauses, { blockEndMs: blockEndMs }),
+        extendIntoSilence(mergeUnreadableUnits(units, { maxVisualWidth: opts.maxVisualWidth, pauses: pauses }), pauses, { blockEndMs: blockEndMs }),
         { blockEndMs: blockEndMs }),
       Math.max(1, Math.floor(Number(opts.minDisplayMs) || BLOCK_MIN_DISPLAY_MS)));
   }

@@ -5,7 +5,7 @@ const ROOT=path.resolve(__dirname,"../..");
 const FIX=__dirname;
 const endpoint=process.env.DUALSUB_CDP_URL||"http://172.19.0.33:9222";
 const publicHost=process.env.DUALSUB_REPLAY_HOST||Object.values(os.networkInterfaces()).flat().find(x=>x&&x.family==="IPv4"&&!x.internal&&/^172\./.test(x.address))?.address||"127.0.0.1";
-const scenarios=(process.env.DUALSUB_REPLAY_SCENARIOS||"happy,empty-track-retry,empty-track-exhaust,block-long-fallback,block-failure,seek-race,block-cache,config-race,disable-inflight,track-switch-race,full-srt,full-srt-cancel,priority-overtake,spa-switch-stale,source-lang-chinese,zh-content-en-code,netflix-happy,wait-deadlock,wait-config-missing,wait-playing-hung,wait-paused-autoplay-hung,wait-paused-hung,wait-paused-success,wait-paused-autoplay-success").split(",");
+const scenarios=(process.env.DUALSUB_REPLAY_SCENARIOS||"happy,empty-track-retry,empty-track-exhaust,block-long-fallback,block-failure,seek-race,block-cache,config-race,disable-inflight,track-switch-race,full-srt,full-srt-cancel,priority-overtake,spa-switch-stale,source-lang-chinese,zh-content-en-code,netflix-happy,wait-deadlock,wait-config-missing,wait-playing-hung,wait-paused-autoplay-hung,wait-paused-hung,wait-paused-success,wait-paused-autoplay-success,wait-disable-playing,wait-disable-paused,wait-replace-playing-hung,wait-replace-paused-hung").split(",");
 for(const name of ["index.html","track.json","semantic.json"])assert.ok(fs.existsSync(path.join(FIX,name)),`missing fixture: ${name}`);
 class CDP{constructor(ws){this.ws=ws;this.id=0;this.pending=new Map();this.onEvent=null;ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.id&&this.pending.has(m.id)){const {resolve,reject}=this.pending.get(m.id);this.pending.delete(m.id);m.error?reject(new Error(m.error.message)):resolve(m.result)}else if(m.method&&this.onEvent){this.onEvent(m)}}}send(method,params={},sessionId){return new Promise((resolve,reject)=>{const id=++this.id;this.pending.set(id,{resolve,reject});this.ws.send(JSON.stringify({id,method,params,...(sessionId?{sessionId}:{})}))})}}
 /* 生产 isolated.js 按 location.hostname 选站点适配器，未支持的站点直接退出。
@@ -90,6 +90,26 @@ const before=(r.paints||[]).filter(x=>x.t<=switchAt);const beforeBi=before.filte
 assert.ok(beforeBi.length>=3,"切换前双语帧仅 "+beforeBi.length+" 帧 —— 渲染没真正跑起来,「无残留」是空窗假绿而非清理生效");
 assert.ok(before.some(x=>x.nativeHidden),"切换前从未隐藏原生字幕 —— 无法证明切换后的恢复是真的");
 const after=(r.paints||[]).filter(x=>x.t>switchAt+600);assert.ok(after.length>=3,"切换后采样帧不足("+after.length+"),观察窗太短证明不了清理");const stale=after.filter(x=>String(x.orig||"").trim()||String(x.trans||"").trim());assert.equal(stale.length,0,"切到中文源后仍残留上一条轨的字幕 "+stale.length+" 帧,例:"+JSON.stringify((stale[0]||{}).orig||"")+" / "+JSON.stringify((stale[0]||{}).trans||""));const stillHidden=after.filter(x=>x.nativeHidden);assert.equal(stillHidden.length,0,"本扩展已不介入,却仍隐藏着 YouTube 原生字幕 "+stillHidden.length+" 帧 —— 用户两头都没有字幕");assert.ok(r.nativeRestored,"收尾时原生字幕未恢复显示");return}
+if(name.startsWith('wait-disable-')){
+  const w=r.waitChecks,paused=name.endsWith('-paused');
+  assert.ok(w&&w.beforeDisable&&w.beforeDisable.paused,'disable prerequisite: no active wait pause');
+  assert.equal(w.initialPaused,paused,'disable initial pause intent drift');
+  assert.equal(w.afterDisable.paused,paused,'disabled extension recaptured playback or resumed user pause');
+  assert.equal(w.afterDisable.plays,paused?0:1,'disable resumed incorrect pause owner');
+  assert.ok(w.afterDisable.ok&&w.afterDisable.rendererRemoved&&w.afterDisable.nativeRestored,'disable did not restore DOM/native captions');
+  return;
+}
+if(name.startsWith('wait-replace-')){
+  const w=r.waitChecks,paused=name.includes('-paused-');
+  assert.ok(w&&w.afterReplace,'replacement branch was never exercised');
+  assert.equal(w.afterReplace.paused,true,'replacement escaped ongoing initial wait');
+  assert.equal(w.afterReplace.plays,0,'replacement inherited obsolete resume permission');
+  assert.equal(w.afterReplace.pauses,paused?0:1,'replacement pause ownership incorrect');
+  assert.equal(w.afterReplaceCap.paused,paused,'cap ignored replacement initial user pause');
+  assert.equal(w.afterReplaceCap.plays,paused?0:1,'cap resumed incorrect video');
+  assert.equal(w.afterReplaceUserPlay.paused,false,'expired replacement guard recaptured play');
+  return;
+}
 if(name==='wait-deadlock'||/^wait-(playing|paused)-/.test(name)){
   assert.equal(r.finished,true,`${name}: lifecycle replay did not finish`);
   const w=r.waitChecks;
