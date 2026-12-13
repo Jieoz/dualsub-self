@@ -102,6 +102,53 @@ async function verify() {
       ], [{ content: "a drop", start: 240, end: 2080 }, { content: "of liquid", start: 2080, end: 5520 }]);
       assert.equal(enough.length, 2, "the retained first-screen fragment is not unreadable by the existing arithmetic; do not blindly merge it");
     }],
+    ["default translation prompt requests natural Japanese-to-Chinese reordering", async () => {
+      let instructions, payload;
+      await assert.rejects(Core.translateContextBlock({
+        cues: [
+          { content: "日本車らしい和の落ち着いた", start: 0, end: 800 },
+          { content: "高級感", start: 800, end: 1600 },
+        ],
+        bypassBoundary: true,
+        apiBaseUrl: "https://fixture.invalid/v1",
+        apiMode: "codex_responses",
+        apiKey: "fixture",
+        apiModel: "fixture",
+        targetLang: "zh-Hans",
+        fetchImpl: async (_url, request) => {
+          const body = JSON.parse(request.body);
+          instructions = body.instructions;
+          payload = JSON.parse(body.input[0].content[0].text);
+          throw new Error("offline prompt capture");
+        },
+      }));
+      assert.equal(payload.sentences.length, 1, "cue cuts without source sentence punctuation remain optional pieces");
+      assert.equal(payload.sentences[0].length, 2);
+      assert.ok(instructions.includes("日译中时优先按中文习惯重排词序和修饰关系"));
+      assert.ok(instructions.includes("不得因此增删信息"));
+    }],
+    ["refinement counts legal lexical groups, not individual timeline characters", async () => {
+      const raw = require("./fixtures/youtube-p1w-ja-decimal-head.json");
+      const cues = Core.cleanupCues(Core.parseJson3(raw));
+      const tokens = Core.buildCanonicalTokenTimeline(cues.slice(4, 8)).tokens.map(t => ({ ...t, tokenId: t.id }));
+      const groups = Core.semanticPlanningGroups(tokens).groups;
+      assert.ok(tokens.length > Core.SEMANTIC_REFINE_MAX_WORDS && groups.length < Core.SEMANTIC_REFINE_MAX_WORDS);
+      let calls = [];
+      const run = async list => Core.refineOversizedSemanticUnits(list, list.map(() => ""), {
+        apiBaseUrl: "https://fixture.invalid/v1", apiModel: "fixture", fetchImpl: async (_, req) => {
+          const p = JSON.parse(JSON.parse(req.body).messages[1].content); calls.push(p);
+          return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ semanticCutsAfter: [p.groups[3].toId] }) } }] }) };
+        },
+      });
+      const result = await run(tokens);
+      assert.equal(calls.length, 0, "a short enumeration should go straight to translation");
+      assert.deepEqual(result, tokens.map(() => ""));
+      const longer = Core.buildCanonicalTokenTimeline(cues.slice(0, 5)).tokens.map(t => ({ ...t, tokenId: t.id }));
+      const cuts = await run(longer);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].currentWordCount, calls[0].groups.length);
+      assert.equal(cuts[longer.findIndex(t => t.id === calls[0].groups[3].toId)], ".");
+    }],
   ];
   const failures = [];
   for (const [name, run] of cases) {

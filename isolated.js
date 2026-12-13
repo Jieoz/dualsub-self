@@ -333,8 +333,12 @@
   }
 
   function clipCueFingerprint(clip) {
-    return (clip && clip.cues || []).map(function (cue) {
-      return [cue.start, cue.end, String(cue.content || "").replace(/\s+/g, " ").trim()].join(":");
+    return Core.hashCacheIdentity(clip && clip.previousSpeech || "") + "|" + (clip && clip.cues || []).map(function (cue) {
+      // 同一显示行可能来自不同原始切口。缓存和换代继承都应跟随送译使用的边界。
+      var spans = (cue.tokens || []).map(function (t) {
+        return [t.start, t.end, t.sentenceEnd ? 1 : 0, t.sourceCueEnd ? 1 : 0].join(",");
+      });
+      return [cue.start, cue.end, String(cue.content || "").replace(/\s+/g, " ").trim(), Core.hashCacheIdentity(spans.join(";"))].join(":");
     }).join("~");
   }
 
@@ -747,11 +751,11 @@
           var cachedResult = await readVerifiedClipCache(clip, segmentationMode, identity, generation);
           if (cachedResult) return { cached: cachedResult };
           if (!identity.apiBaseUrl || !identity.apiModel) throw new Error("translation configuration missing");
-          // 不计算 contextBefore/contextAfter：跨块连贯性由整句送译保证
-          // （translateSentenceScreens 一次发整段连续语音），不靠额外发相邻 cue。
+          // 仅将紧邻原文作为指代参考，不参与本块时间和位置编号。
           if (state.accessError) throw state.accessError;
           var result = await Core.translateContextBlock({
             cues: clip.cues,
+            previousSpeech: clip.previousSpeech,
             bypassBoundary: clip.index === 0,
             apiBaseUrl: identity.apiBaseUrl, apiMode: identity.apiMode,
             apiKey: identity.apiKey,

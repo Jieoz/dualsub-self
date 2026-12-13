@@ -515,6 +515,7 @@
         start: Math.round(start),
         end: Math.round(end),
         rollingEnd: Number.isFinite(rolling) && rolling >= end ? Math.round(rolling) : undefined,
+        sourceCueEnd: token.sourceCueEnd === true,
         sentenceEnd: !!token.sentenceEnd,
         nativeTiming: token.nativeTiming !== false,
       };
@@ -580,7 +581,12 @@
   function buildCanonicalTokenTimeline(cues) {
     var raw = [];
     repairImplausibleCueTiming(cues).forEach(function (cue) {
-      appendTimelineTokens(raw, timelineTokensForCue(cue));
+      var incoming = timelineTokensForCue(cue);
+      // 仅保留整条按 cue 计时的原始切口。快照中的显示行和滚动词轨不是原始切口。
+      if (incoming.length && !cue.sourceFingerprint && incoming.every(function (t) { return !t.nativeTiming; })) {
+        incoming[incoming.length - 1].sourceCueEnd = true;
+      }
+      appendTimelineTokens(raw, incoming);
     });
 
     var canonical = raw.map(function (token) {
@@ -588,6 +594,7 @@
         text: collapseWhitespace(token.text),
         startMs: toInt(token.start, 0),
         endMs: Math.max(toInt(token.end, 0), toInt(token.start, 0)),
+        sourceCueEnd: token.sourceCueEnd === true,
         sentenceEnd: !!token.sentenceEnd,
         nativeTiming: token.nativeTiming === true,
       };
@@ -610,6 +617,7 @@
       return {
         id: fingerprint + ":" + index,
         index: index,
+        sourceCueEnd: token.sourceCueEnd,
         text: token.text,
         startMs: token.startMs,
         endMs: token.endMs,
@@ -1074,7 +1082,8 @@
             start: token.startMs,
             end: token.endMs,
             sentenceEnd: !!token.sentenceEnd,
-        nativeTiming: token.nativeTiming,
+            sourceCueEnd: token.sourceCueEnd === true,
+            nativeTiming: token.nativeTiming,
           };
         }),
       };
@@ -2035,6 +2044,7 @@
   var DEFAULT_SYSTEM_PROMPT =
     "你是专业中文字幕翻译。源字幕可以是任意语言。先通读给出的连续语流，按整句理解，再用自然、准确、简洁的简体中文表达说话者的完整意思。\n" +
     "理解和可读性优先于逐词、逐行对齐；不得遗漏、重复、臆造，不为了凑成整句而补出源文没有的内容。\n" +
+    "让观众听起来像说话者在用中文讲述。日译中时优先按中文习惯重排词序和修饰关系，把层层定语化成短句或动词，保留对比、语气和具体细节，不得因此增删信息。\n" +
     "人称和视角跟随说话者：他说“我们”就译“我们”，即使句尾带“you guys”这类称呼也不改成人称代词。连接词只有在原文明说时才用，不要替原文补“既然”“所以”“但是”。\n" +
     "中文字幕屏尾不输出中文句号“。”，一屏内仍有完整的两句时保留句间句号；疑问句和感叹句保留问号或感叹号，必要的逗号可以保留。专名、数字、单位和固定表达必须保持完整。\n" +
     "严格遵守随后给出的 JSON 协议，只返回 JSON，不要返回 Markdown、解释或思考过程。";
@@ -2657,13 +2667,14 @@
       // 被判为 unknown 而整包抛错（表现为补切请求发了但一刀不落）。
       // 段末切点在拿到结果之后再丢弃。
       var allowed = planning.groups.map(function (group) { return group.toId; });
-      if (allowed.length < 2) continue;
+      // 时间轴可能逐字计数。是否需要补切与发给模型的词数都按可切词组判断。
+      if (allowed.length <= maxWords) continue;
       var payload = {
         sourceText: planning.sourceText,
         groups: planning.groups.map(function (group) {
           return { fromId: group.fromId, toId: group.toId, text: group.text };
         }),
-        currentWordCount: chunk.length,
+        currentWordCount: allowed.length,
         targetMaxWords: maxWords,
       };
       try {
@@ -2984,9 +2995,10 @@
   // 连续 piece，可以把多个 piece 合成一屏。中文切口因此落在中文自然停顿处，每屏的时间
   // 仍由它覆盖的 piece 的词级时间戳决定（startMs 红线不变）。
   var SCREEN_PROTOCOL_PROMPT =
-    "\n输入 sentences 按顺序给出若干句原文，每句由一个或多个连续片段 piece 组成；piece 只是可选的切屏位置，不是翻译单位。\n" +
+    "\n输入 sentences 按真实句末或长停顿分组，组间必须换屏。无标点的一组可能含多个话题。组内连续片段 piece 只提供可选切口，要通读整组。\n" +
     "做法：每句先整句译成通顺中文，再把这句中文切成字幕屏。每屏覆盖连续的若干 piece（from 到 to，可以只有一个，也可以合并多个），屏的切口只能落在 piece 之间。\n" +
-    "中文切口要在自然停顿处（逗号、分句之间），绝不能把一个词、专名或数字+单位劈到两屏；每屏不超过 maxChars 个汉字。屏数越少越好：一句话不超过 maxChars 就整句一屏；相邻两屏合起来不超过 maxChars 就合成一屏，只有放不下才切。\n" +
+    "中文切口要在自然停顿处（逗号、分句之间），绝不能把一个词、专名或数字+单位劈到两屏；每屏不超过 maxChars 个汉字。先按意思分屏，再考虑字数。各自说清一件事的相邻片段要分屏，即使合起来放得下，也不要用句号、分号挤在一起。同一件事尽量说完，并列短项和共同结论尽量同屏。\n" +
+    "shortCharHints 按组首 id 给出整组可读的建议字数。短句先结合前后文判断语气，再用自然口语精简。保留犹豫、转折和随口带过的语气，区分不确定、不知道和不理解。不要为省字改变原意，必要时可超出建议。\n" +
     "每屏文字对应它覆盖的那段原文，可以在一句之内为中文语序微调，但不得把别的句子的内容提前或挪后。原文句末标点（. ! ? 等）之后必须换屏，绝不跨句合并。\n" +
     "每屏单独读也必须忠实于原意：否定、条件、目的、比较不得被切到两屏，以致前后屏连读时意思变反或变弱；拆不开就压缩措辞放进一屏。屏尾不留逗号、顿号、冒号。\n" +
     "协议硬约束：只返回 {\"screens\":[{\"from\":\"u0\",\"to\":\"u1\",\"text\":\"…\"}]}；所有屏按顺序首尾相接、恰好覆盖全部 piece 一次，from/to 原样复制 piece id，不要输出其他字段。";
@@ -3059,6 +3071,7 @@
       // （ds-40-v18 第 18 屏「它被引用了三次，但到视频结束时」）。只认源文自带的句末标点，
       // 不认语义阶段的分组：分组是分句级的，按它拦会挡掉「electric | kettles」这类必须的合并。
       for (var k = from; k < to; k++) {
+        if (pieces[k].pauseAfter) throw new Error("screen coverage crosses pause after " + pieces[k].alias + "，长停顿处必须换屏");
         if (pieces[k].endsSentence) {
           // 跨句合并：模型把两句并进一屏。lenient 下接受次优显示（内容没丢，只是断句
           // 少一次），strict 下 fail-closed（ds-40-v18 的教训只在严格模式有意义）。
@@ -3147,9 +3160,12 @@
   /** 整句送译，返回按 piece 覆盖的中文屏 [{from,to,text}]（from/to 为 piece 下标）。 */
   async function translateSentenceScreens(opts) {
     opts = opts || {};
+    var pauseMs = blockPauseThreshold(opts);
     var pieces = (opts.pieces || []).map(function (piece, index) {
+      var next = opts.pieces[index + 1];
       return {
         alias: "u" + index,
+        pauseAfter: !!next && Number(next.start) - Number(piece.end) >= pauseMs,
         sourceText: collapseWhitespace(piece.content || ""),
         tokenStart: piece.tokenStart,
         tokenEnd: piece.tokenEnd,
@@ -3163,12 +3179,28 @@
     var sentences = [];
     pieces.forEach(function (piece, index) {
       // Semantic/cue cuts are optional pieces, not hard source sentence boundaries.
-      if (!index || pieces[index - 1].endsSentence) sentences.push([]);
+      if (!index || pieces[index - 1].endsSentence || pieces[index - 1].pauseAfter) sentences.push([]);
       sentences[sentences.length - 1].push({ id: piece.alias, text: piece.sourceText });
     });
     var maxChars = Math.max(4, Math.floor((Number(opts.maxVisualWidth) || TRANSLATION_DISPLAY_MAX_WIDTH) / 2));
-    var userContent = JSON.stringify({ maxChars: maxChars, sentences: sentences });
+    // 预算按整组给出，不能把短 piece 误当作需要单独翻译的短句。
+    var shortCharHints = {};
+    var first = 0;
+    sentences.forEach(function (row) {
+      var last = first + row.length - 1;
+      var duration = pieces[last].endMs - pieces[first].startMs;
+      var budget = Math.max(1, Math.floor(duration / READING_MS_PER_CHAR));
+      if (duration > 0 && budget < maxChars) shortCharHints[pieces[first].alias] = budget;
+      first = last + 1;
+    });
+    var payload = { maxChars: maxChars, sentences: sentences };
+    if (Object.keys(shortCharHints).length) payload.shortCharHints = shortCharHints;
     var baseSys = buildSystemPrompt(opts.targetLang, opts.systemPrompt) + SCREEN_PROTOCOL_PROMPT;
+    if (opts.previousSpeech) {
+      payload.previousSpeech = opts.previousSpeech;
+      baseSys += "\npreviousSpeech 是前一段已显示的原文，仅用来判断话题、指代和语气，不能翻译或续写它。只翻译 sentences。指代不明时保留代词，别把举例当成主题。";
+    }
+    var userContent = JSON.stringify(payload);
     // 内核级自愈：lenient 降级（丢弃倒写/重叠屏、置空巨型屏）会在覆盖里留下「无译文
     // piece」——渲染层回退英文的局部洞（2026-10-04 真机 0.4.17：clip 48-78s 三处落洞）。
     // 对洞区间再发一次请求只补洞；补不出才回退。retryHoles 默认开，浏览器扩展与
@@ -3347,7 +3379,8 @@
   // v15: 语义主路径（semanticOnly）。
   // v16: 提示词要求每屏中文本地闭合；语义路径接可读性合并，合并处补逗号。
   // v23: true-source sentence grouping changed; invalidate old fragmented translations.
-  var BLOCK_CONTRACT_VERSION = "block-v23";
+  // v24: 原始切口、停顿分组、短句阅读预算与词组补切。
+  var BLOCK_CONTRACT_VERSION = "block-v24";
 
   var BLOCK_SEGMENT_MAX_GAP_MS = 750;
   var BLOCK_MIN_DISPLAY_MS = 300;
@@ -3369,13 +3402,17 @@
    */
   var DISPLAY_SOFT_OVERFLOW = 2;
 
+  function blockPauseThreshold(opts) {
+    return Math.max(1, Math.floor(Number(opts.maxInternalGapMs) || BLOCK_SEGMENT_MAX_GAP_MS));
+  }
+
   /** 源轨里所有 ≥ maxInternalGapMs 的真实停顿区间（说话人停下来的静音段） */
   function longPauseRanges(cues, maxInternalGapMs) {
     var ranges = [];
     if (!(maxInternalGapMs > 0)) return ranges;
     for (var i = 1; i < cues.length; i++) {
-      var gapStart = Number(cues[i - 1].end);
-      var gapEnd = Number(cues[i].start);
+      var gapStart = Number(cues[i - 1].endMs != null ? cues[i - 1].endMs : cues[i - 1].end);
+      var gapEnd = Number(cues[i].startMs != null ? cues[i].startMs : cues[i].start);
       if (gapEnd - gapStart >= maxInternalGapMs) ranges.push([gapStart, gapEnd]);
     }
     return ranges;
@@ -3484,16 +3521,18 @@
   function materializeReadableSemanticUnits(segments, cues, opts) {
     opts = opts || {};
     cues = cues || [];
-    var units = materializeSemanticTranslation(segments, cues, opts);
+    var timeline = opts.tokens || buildCanonicalTokenTimeline(cues);
+    var units = materializeSemanticTranslation(segments, cues, Object.assign({}, opts, { tokens: timeline }));
     var lastCue = cues[cues.length - 1];
-    var pauses = longPauseRanges(cues, Math.max(0, Math.floor(Number(opts.maxInternalGapMs) || BLOCK_SEGMENT_MAX_GAP_MS)));
+    var pauseMs = blockPauseThreshold(opts);
+    var pauses = longPauseRanges(cues, pauseMs).concat(longPauseRanges(timeline.tokens || timeline, pauseMs));
     // 收尾顺序固定：合并读不完的屏 → 借静音 → 桥接 ≤600ms 屏间空洞 → 去重叠兜底。
     // 桥接只处理借完静音后仍剩下的句间短缝（语义重组的屏界 ≠ 源 cue 界）。
     return enforceDisplayMonotonicity(
       bridgeDisplayGaps(
         extendIntoSilence(mergeUnreadableUnits(units, { maxVisualWidth: opts.maxVisualWidth, pauses: pauses }), pauses,
           { blockEndMs: Number(lastCue && lastCue.end) || 0 }),
-        { blockEndMs: Number(lastCue && lastCue.end) || 0 }),
+        { blockEndMs: Number(lastCue && lastCue.end) || 0, pauses: pauses }),
       Math.max(1, Math.floor(Number(opts.minDisplayMs) || BLOCK_MIN_DISPLAY_MS)));
   }
 
@@ -3513,6 +3552,7 @@
         : (blockEndMs > 0 ? blockEndMs : 0);
       if (!(ceiling > units[i].endMs)) continue;
       if (ceiling - units[i].endMs > maxBridgeMs) continue;
+      if ((opts.pauses || []).some(function (p) { return p[0] < ceiling && p[1] > units[i].endMs; })) continue;
       units[i].endMs = ceiling;
     }
     return units;
@@ -3694,12 +3734,12 @@
     if (!units.length) return [];
     units.sort(function (a, b) { return a.startMs - b.startMs || a.endMs - b.endMs; });
     var cues = (pieces || []).map(function (p) { return { start: Number(p.start), end: Number(p.end) }; });
-    var pauses = longPauseRanges(cues, Math.max(0, Math.floor(Number(opts.maxInternalGapMs) || BLOCK_SEGMENT_MAX_GAP_MS)));
+    var pauses = longPauseRanges(cues, blockPauseThreshold(opts));
     var blockEndMs = cues.length ? cues[cues.length - 1].end : 0;
     return enforceDisplayMonotonicity(
       bridgeDisplayGaps(
         extendIntoSilence(mergeUnreadableUnits(units, { maxVisualWidth: opts.maxVisualWidth, pauses: pauses }), pauses, { blockEndMs: blockEndMs }),
-        { blockEndMs: blockEndMs }),
+        { blockEndMs: blockEndMs, pauses: pauses }),
       Math.max(1, Math.floor(Number(opts.minDisplayMs) || BLOCK_MIN_DISPLAY_MS)));
   }
 
@@ -3813,12 +3853,20 @@
       });
     }
     if (tokenCursor !== timeline.tokens.length) throw new Error("semantic token packing coverage mismatch");
-    // JSON3 词级时间与原始句号分别保存。把明确句尾作为模型可用的切屏点。
+    // 原字幕切口只增加可选位置，不能打断词组或数量短语，也不产生句号。
+    var cueCuts = new Set();
+    if (timeline.tokens.some(function (t) { return t.sourceCueEnd; })) {
+      semanticPlanningGroups(timeline.tokens).groups.forEach(function (g) {
+        if (timeline.tokens[g.tokenEnd - 1].sourceCueEnd) cueCuts.add(g.tokenEnd);
+      });
+    }
+    var pauseMs = blockPauseThreshold(opts);
     semanticCues = semanticCues.flatMap(function (piece) {
       var start = piece.tokenStart, result = [];
       for (var i = start; i < piece.tokenEnd; i++) {
         var end = timeline.tokens[i].sentenceEnd;
-        if (!end && i + 1 !== piece.tokenEnd) continue;
+        if (!end && !cueCuts.has(i + 1) && i + 1 !== piece.tokenEnd &&
+            timeline.tokens[i + 1].startMs - timeline.tokens[i].endMs < pauseMs) continue;
         var span = timeline.tokens.slice(start, i + 1);
         var content = start === piece.tokenStart && i + 1 === piece.tokenEnd ? piece.content : joinRestoredWords(span.map(function (t) { return t.text; }));
         if (end && !SENTENCE_FINAL_RE.test(content)) content += ".";
@@ -3830,6 +3878,8 @@
     });
     var screens = await translateSentenceScreens({
       pieces: semanticCues,
+      previousSpeech: opts.previousSpeech,
+      maxInternalGapMs: pauseMs,
       apiBaseUrl: opts.apiBaseUrl, apiMode: opts.apiMode,
       apiKey: opts.apiKey,
       apiModel: opts.apiModel,
@@ -4222,8 +4272,20 @@
         }
       }
       }
+      // 只给下一块提供紧邻的原文，跨停顿不沿用话题，整行截取避免切词。
+      var previous = [];
+      var previousChars = 0;
+      var prevClip = clips[clips.length - 1];
+      for (var pi = startIndex - 1; prevClip && pi >= prevClip.startIndex; pi--) {
+        if (cues[pi + 1].start - cues[pi].end >= blockPauseThreshold(opts)) break;
+        var line = collapseWhitespace(cues[pi].content || "");
+        if (previousChars + line.length > 240) break;
+        previous.unshift(line);
+        previousChars += line.length + 1;
+      }
       clips.push({
         index: clips.length,
+        previousSpeech: joinRestoredWords(previous),
         startMs: startMs,
         endMs: group[group.length - 1].end,
         cues: group,
