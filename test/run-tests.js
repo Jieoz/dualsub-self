@@ -117,15 +117,14 @@ function test(name, fn) {
   }
 }
 
-async function asyncTest(name, fn) {
-  try {
-    await fn();
-    passed++;
-    console.log("  ✓ " + name);
-  } catch (e) {
-    failed++;
-    console.error("  ✗ " + name + "\n      " + (e && e.message ? e.message : e));
-  }
+function asyncTest(name, fn) {
+  // 顶层和 main 中未显式 await 的异步用例也必须先于汇总结束。
+  const result = Promise.resolve().then(fn).then(
+    () => { passed++; console.log("  ✓ " + name); },
+    e => { failed++; console.error("  ✗ " + name + "\n      " + (e && e.message ? e.message : e)); }
+  );
+  pendingTests.push(result);
+  return result;
 }
 
 /* ============ 1. json3 解析 ============ */
@@ -2139,35 +2138,49 @@ test("词数超限兜底切点取就近词法组边界（中点平衡切分已�
 test("整句翻译：模型可把多个英文 piece 合成一屏，中文不再跟着英文切点劈词", async () => {
   // 2026-10-01 真轨 ds-40-r1001b：英文被切成 "…to make electric" | "kettles worth it."，
   // 逐屏翻译只能产出「让电热」|「水壶物有所值」。整句协议下模型把两段合成一屏。
-  const cues = [
-    { start: 46637, end: 48495, content: "supply just doesn't have the gusto to make electric" },
-    { start: 49440, end: 51800, content: "kettles worth it." },
-  ];
+  // 直接取原轨，旧手写时间在 electric 与 kettles 之间凭空造出 945ms 停顿。
+  const raw = require("./fixtures/youtube-json3-rolling-raw.json");
+  const words = Core.buildCanonicalTokenTimeline(Core.cleanupCues(Core.parseJson3(raw))).tokens
+    .filter(t => t.startMs >= 47680 && t.startMs < 51920);
+  const split = words.findIndex(t => t.text === "kettles");
+  assert.equal(words[split - 1].text, "electric");
+  assert.equal(words[split - 1].endMs, words[split].startMs);
+  const cues = [words.slice(0, split), words.slice(split)].map(span => ({
+    start: span[0].startMs, end: span.at(-1).endMs, content: span.map(t => t.text).join(" "),
+    tokens: span.map(t => ({ ...t, start: t.startMs, end: t.endMs })),
+  }));
   let sent;
   const out = await Core.translateContextBlock({
     cues, apiBaseUrl: "https://example.test", ["api" + "Key"]: "k", apiModel: "m", targetLang: "zh-Hans", maxVisualWidth: 48,
     fetchImpl: async (_url, req) => {
       sent = JSON.parse(JSON.parse(req.body).messages[1].content);
       if (sent.tokens) {
-        const cut = sent.groups.find((g) => /electric$/.test(g.text));
-        return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ semanticCutsAfter: cut ? [cut.toId] : [] }) } }] }) };
+        const cut = sent.tokens.find(t => t.text === "electric");
+        assert.ok(sent.groups.includes(cut.id));
+        return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ semanticCutsAfter: [cut.id] }) } }] }) };
       }
       const ids = sent.sentences.flat().map((p) => p.id);
       return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ screens: [{ from: ids[0], to: ids[ids.length - 1], text: "供电根本带不动电热水壶" }] }) } }] }) };
     },
   });
   assert.ok(Array.isArray(sent.sentences) && typeof sent.maxChars === "number", "请求按整句发送并给出每屏字数上限");
+  assert.equal(sent.sentences.length, 1);
+  assert.ok(sent.sentences[0].some((piece, i, a) => /electric$/.test(piece.text) && /^kettles/.test(a[i + 1]?.text)));
   assert.strictEqual(out.units.length, 1, "两个 piece 合成一屏");
   assert.strictEqual(out.units[0].translation, "供电根本带不动电热水壶");
-  assert.strictEqual(out.units[0].startMs, 46637, "startMs 取首个 piece 的词级时间");
+  assert.strictEqual(out.units[0].startMs, 47680, "startMs 取首个 piece 的词级时间");
+  assert.strictEqual(out.units[0].endMs, 51920);
   assert.ok(/electric kettles worth it/.test(out.units[0].originalText), "原文行同步合并");
 });
 
-test("整句协议提示词要求少屏：放得下就合并，不按英文 piece 一屏一屏翻", () => {
-  // ds-40-v17 真轨：「我们的120伏电源根本没有」|「足够的功率」|「让电热水壶值得购买」
-  // 一句切三屏，中间屏只有 1.3 秒。模型默认一 piece 一屏，必须明说合并优先。
-  assert.ok(/屏数越少越好/.test(Core.SCREEN_PROTOCOL_PROMPT));
-  assert.ok(/相邻两屏合起来不超过 maxChars 就合成一屏/.test(Core.SCREEN_PROTOCOL_PROMPT));
+test("整句协议优先合并同一意思和共用结论的短项，独立陈述不按字数强并", () => {
+  // 电水壶的目的从句与主句、共用谓语的短枚举都应尽量同屏。
+  // 车漆与木工各有独立陈述，即使不超宽也不能因要求最少屏数而拼接。
+  const prompt = Core.SCREEN_PROTOCOL_PROMPT;
+  assert.match(prompt, /同一件事尽量说完/);
+  assert.match(prompt, /并列短项.{0,8}共同结论.{0,8}同屏/);
+  assert.match(prompt, /各自.{0,20}分屏/);
+  assert.doesNotMatch(prompt, /相邻两屏合起来不超过 maxChars 就合成一屏/);
   // ds-40-v18 第 15/16 屏：「电源实在没劲」|「让电热水壶变得不值得使用」——目的从句被切开后意思反了。
   assert.ok(/绝不跨句合并/.test(Core.SCREEN_PROTOCOL_PROMPT));
   assert.ok(/否定、条件、目的、比较不得被切到两屏/.test(Core.SCREEN_PROTOCOL_PROMPT));
@@ -2238,7 +2251,7 @@ test("parseScreenCoverageResponse 结构缺口降级补空屏，不再连坐整�
 });
 
 test("提示词改变显示形态必须伴随缓存契约升版", () => {
-  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v23");
+  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v24");
   assert.ok(!/每屏译文以句号/.test(Core.DEFAULT_SYSTEM_PROMPT), "提示词不得同时要求写句号又禁止句号");
   // 2026-10-01 真轨：示例里把 "I could get my hands on" 写成「烧水的速度还比炉灶快得多」，
   // 等于教模型臆造；ds-40-r1001 出现「也就是在北美这边」「至于测试结果，稍后再看」。

@@ -26,6 +26,99 @@ function assertCoverage(result, count) {
 }
 async function verify() {
   const cases = [
+    ["short sentence budgets use the full spoken span across optional pieces", async () => {
+      const pieces = [
+        { content: "I", start: 20480, end: 20560 }, { content: "don't know.", start: 20560, end: 20960 },
+        { content: "Doesn't matter.", start: 20960, end: 21439 }, { content: "Now for the next topic.", start: 21439, end: 26640 },
+      ];
+      let sent, system;
+      const result = await Core.translateSentenceScreens({ ...options, pieces, systemPrompt: "专用风格", fetchImpl: async (_, req) => {
+        const body = JSON.parse(req.body); system = body.messages[0].content; sent = JSON.parse(body.messages[1].content);
+        return response({ screens: [{ from: "u0", to: "u1", text: "我不知道" }, { from: "u2", to: "u2", text: "无所谓" },
+          { from: "u3", to: "u3", text: "现在来说下个话题" }] });
+      } });
+      assert.deepEqual(sent.shortCharHints, { u0: 4, u2: 4 });
+      assert.match(system, /不确定.{0,15}不理解/, "shortening should preserve the difference between uncertainty and misunderstanding");
+      assert.ok(system.startsWith("专用风格") && system.includes("shortCharHints") && !system.includes("日译中"));
+      assert.deepEqual(result.map(s => [s.from, s.to]), [[0, 1], [2, 2], [3, 3]]);
+    }],
+    ["both paths split at real silence even when the planner and translator join across it", async () => {
+      for (const bypassBoundary of [true, false]) {
+        const cues = [{ content: "blue", start: 0, end: 1350 }, { content: "green", start: 2100, end: 3750 }];
+        const sent = [];
+        const result = await Core.translateContextBlock({ ...options, cues, bypassBoundary, fetchImpl: async (_, req) => {
+          const payload = JSON.parse(JSON.parse(req.body).messages[1].content);
+          if (payload.tokens) return response({ semanticCutsAfter: [] });
+          sent.push(payload.sentences.map(row => row.map(p => p.text)));
+          if (sent.length === 1) return response({ screens: [{ from: "u0", to: payload.sentences.flat().at(-1).id, text: "蓝色和绿色" }] });
+          return response({ screens: [{ from: "u0", to: "u0", text: "蓝色" }, { from: "u1", to: "u1", text: "绿色" }] });
+        } });
+        assert.deepEqual(result.units.map(u => [u.startMs, u.endMs]), [[0, 1350], [2100, 3750]]);
+        assert.deepEqual(sent, [[["blue"], ["green"]], [["blue"], ["green"]]]);
+        assert.deepEqual(Core.materializeReadableSemanticUnits(result.segments, cues, { requireIntegrity: true }), result.units);
+      }
+    }],
+    ["pause within a snapshot cue cannot be swallowed during readability merging", async () => {
+      const cues = [{ content: "blue green", start: 0, end: 2700, tokens: [
+        { text: "blue", start: 0, end: 180 }, { text: "green", start: 930, end: 2700 },
+      ] }];
+      const result = await Core.translateContextBlock({ ...options, cues, bypassBoundary: true, fetchImpl: async (_, req) => {
+        const p = JSON.parse(JSON.parse(req.body).messages[1].content);
+        return response({ screens: p.sentences.flat().map((piece, i) => ({ from: piece.id, to: piece.id, text: i ? "绿色" : "蓝色的部分" })) });
+      } });
+      assert.deepEqual(result.units.map(u => [u.startMs, u.endMs]), [[0, 180], [930, 2700]]);
+      assert.deepEqual(Core.materializeReadableSemanticUnits(result.segments, cues, { requireIntegrity: true }), result.units);
+    }],
+    ["a sub-threshold gap permits a coherent screen and a quantity has no optional cut", async () => {
+      const cues = [{ content: "height", start: 0, end: 1150 }, { content: "above sea level", start: 1899, end: 3010 }];
+      let sent;
+      const result = await Core.translateContextBlock({ ...options, cues, bypassBoundary: true, fetchImpl: async (_, req) => {
+        sent = JSON.parse(JSON.parse(req.body).messages[1].content);
+        return response({ screens: [{ from: "u0", to: "u1", text: "海拔高度" }] });
+      } });
+      assert.equal(result.units.length, 1); assert.equal(sent.sentences.length, 1);
+      const tokens = [{ text: "0.1", start: 0, end: 600, sourceCueEnd: true }, { text: "mm", start: 600, end: 1400 }];
+      await Core.translateContextBlock({ ...options, cues: [{ start: 0, end: 1400, content: "0.1 mm", tokens }], bypassBoundary: true,
+        fetchImpl: async (_, req) => {
+          sent = JSON.parse(JSON.parse(req.body).messages[1].content);
+          return response({ screens: [{ from: "u0", to: "u0", text: "0.1毫米" }] });
+        } });
+      assert.deepEqual(sent.sentences.flat().map(p => p.text), ["0.1 mm"]);
+    }],
+    ["retained cue-timed list can be grouped with its predicate after browser resegmentation", async () => {
+      const raw = require("./fixtures/youtube-p1w-ja-decimal-head.json");
+      const source = Core.cleanupCues(Core.parseJson3(raw));
+      const timeline = Core.buildCanonicalTokenTimeline(source);
+      const fallback = Core.resegmentCues(source, { tailTrimMs: Core.DEFAULT_CONFIG.tailTrimMs,
+        maxWords: Core.DISPLAY_UNIT_MAX_WORDS, maxVisualWidth: Core.SOURCE_DISPLAY_MAX_WIDTH,
+        continuationMaxWords: Core.SOURCE_UNIT_MAX_WORDS, rollingSource: true });
+      const cues = Core.cuesFromTimelineSnapshot(Core.createTimelineSnapshot({ timeline, units: Core.buildCueTokenSpanUnits(timeline, fallback) }));
+      let payload, instructions, calls = 0;
+      const result = await Core.translateContextBlock({ ...options, cues, bypassBoundary: true, fetchImpl: async (_, req) => {
+        calls++;
+        instructions = JSON.parse(req.body).messages[0].content;
+        payload = JSON.parse(JSON.parse(req.body).messages[1].content);
+        const pieces = payload.sentences.flat();
+        const first = pieces.findIndex(p => p.text === "塗装");
+        const last = pieces.findIndex(p => p.text === "どれをとっても超一流");
+        const screens = [];
+        for (let i = 0; i < pieces.length; i++) {
+          const list = first >= 0 && i === first && last > first;
+          screens.push({ from: pieces[i].id, to: pieces[list ? last : i].id, text: list ? "车漆、发动机、装饰，样样顶尖" : "字幕" + i });
+          if (list) i = last;
+        }
+        return response({ screens });
+      } });
+      assert.equal(payload.sentences.length, 1);
+      assert.equal(calls, 1);
+      const list = result.units.find(u => u.originalText === "塗装エンジン装飾どれをとっても超一流");
+      assert.ok(list, "the source list and predicate must be addressable without neighbouring topics");
+      assert.match(instructions, /共同结论.{0,15}同屏/);
+      assert.match(instructions, /各自.{0,20}分屏/, "independent statements must take precedence over the width-based merge preference");
+      assert.deepEqual([list.startMs, list.endMs, list.tokenStart, list.tokenEnd], [8438, 12725, 62, 80]);
+      assertCoverage(result, timeline.tokens.length);
+      assert.deepEqual(Core.materializeReadableSemanticUnits(result.segments, cues, { requireIntegrity: true }), result.units);
+    }],
     ["retained full first-clip pipeline advertises one true sentence with two unchanged pieces", async () => {
       const cues = retainedFirstSentence();
       let calls = 0, payload;
@@ -94,9 +187,10 @@ async function verify() {
     }],
     ["new grouping contract invalidates otherwise identical old translated cache keys", () => {
       const identity = { videoId: "fixture", trackCode: "en", apiModel: "fixture", sourceText: "same source", targetLang: "zh-Hans" };
-      assert.equal(Core.BLOCK_CONTRACT_VERSION, "block-v23");
+      assert.notEqual(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v23" }));
+      assert.equal(Core.BLOCK_CONTRACT_VERSION, "block-v24");
       assert.notEqual(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v22" }));
-      assert.equal(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v23" }));
+      assert.equal(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v24" }));
     }],
     ["unknown coverage IDs remain rejected", () => {
       assert.throws(() => Core.parseScreenCoverageResponse(JSON.stringify({ screens: [{ from: "u0", to: "missing", text: "完整译文" }] }),

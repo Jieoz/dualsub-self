@@ -12,6 +12,44 @@ function productionFunction(name, next) {
   assert.ok(start >= 0 && end > start, "production anchors drifted: " + name);
   return source.slice(start, end);
 }
+function cachedCuts() {
+  const scope = vm.createContext({Core});
+  vm.runInContext(productionFunction("clipCueFingerprint", "function translationIdentitySnapshot"), scope);
+  function key(first) {
+    return scope.clipCueFingerprint({cues:[{start:0,end:2000,content:"red green",tokens:[
+      {text:"red",start:0,end:900,...first}, {text:"green",start:900,end:2000}]}]});
+  }
+  assert.notEqual(key({}), key({sourceCueEnd:true}), "optional source cut changed without a cache miss");
+  assert.notEqual(key({}), key({sentenceEnd:true}), "sentence boundary changed without a cache miss");
+  assert.notEqual(key({}), key({end:150}), "internal pause changed without a cache miss");
+  assert.equal(key({}), key({sourceCueEnd:false}));
+}
+async function precedingSpeech() {
+  const scope = vm.createContext({Core, config: Core.DEFAULT_CONFIG});
+  vm.runInContext(productionFunction("clipCueFingerprint", "function translationIdentitySnapshot") +
+    productionFunction("sliceTimelineClips", "function clipIdxAtIn"), scope);
+  const source = ["We boil water", "for many reasons.", "This is common."].map((content,i) => ({content,start:i*6000,end:i*6000+6000}));
+  const [first, next] = scope.sliceTimelineClips(source);
+  assert.ok(!first.previousSpeech);
+  assert.equal(next.previousSpeech, "We boil water for many reasons.", "the next clip needs the actual topic");
+  assert.notEqual(scope.clipCueFingerprint(next), scope.clipCueFingerprint({...next,previousSpeech:"Another subject"}));
+  let calls = 0, sent;
+  const result = await Core.translateContextBlock({ cues:next.cues, previousSpeech:next.previousSpeech, apiBaseUrl:"https://fixture.invalid", apiModel:"fixture",
+    fetchImpl:async (_, req) => {
+      const body = JSON.parse(req.body), p = JSON.parse(body.messages[1].content); calls++;
+      const out = p.tokens ? {semanticCutsAfter:[]} : {screens:[{from:"u0",to:"u0",text:"烧水很常见"}]};
+      if (p.tokens) assert.ok(!p.previousSpeech);
+      else { sent = p; assert.match(body.messages[0].content, /previousSpeech/); }
+      return {ok:true,json:async()=>({choices:[{message:{content:JSON.stringify(out)}}]})};
+    }});
+  assert.equal(calls,2);
+  assert.equal(sent.previousSpeech,next.previousSpeech);
+  assert.deepEqual(sent.sentences.flat().map(p=>p.text),["This is common."]);
+  assert.equal(result.units.length,1); assert.equal(result.units[0].startMs,12000);
+  assert.equal(result.units[0].originalText,"This is common.");
+  const afterGap = scope.sliceTimelineClips([...source.slice(0,2),{...source[2],start:12750}]);
+  assert.ok(!afterGap[1].previousSpeech);
+}
 function seekGap() {
   const clips = Array.from({length: 8}, (_, index) => ({index, startMs:index * 20000, endMs:index * 20000 + 5000}));
   const state = {clips, segmentationMode:"block", lastPrefetchMs:-1e9, timelineEpoch:1, requestGeneration:1};
@@ -151,7 +189,9 @@ function replacementWaiting() {
   assert.equal(replacement.plays,0,"success resumed a different element than the paused owner");
 }
 async function verify(only) {
-  const cases = [["seek in source silence prioritizes upcoming clip", seekGap], ["readability preserves real source silence on fresh/cache/shared paths", preserveSilence],
+  const cases = [["cache and inherited translations follow source timing and optional cuts", cachedCuts],
+    ["previous speech resolves pronouns without changing output coverage", precedingSpeech],
+    ["seek in source silence prioritizes upcoming clip", seekGap], ["readability preserves real source silence on fresh/cache/shared paths", preserveSilence],
     ["disable waiting removes guard and releases only owned playback", disableWaiting],
     ["replacement waiting binds pause ownership to the actual video", replacementWaiting]];
   let total = 0;

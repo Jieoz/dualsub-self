@@ -205,8 +205,8 @@ async function run() {
     const clip = clips[ci], ct0 = Date.now();
     let result;
     try {
-      // 与生产一致：不再传 contextBefore/contextAfter（payload 从不读取）。
-      result=await Core.translateContextBlock(Object.assign({cues:clip.cues,bypassBoundary:clip.index===0,maxVisualWidth:48,onRefineFailure:(m)=>stats.refineFailures.push(m),onUsage:(u)=>{
+      // 跟随浏览器的上文范围和本块覆盖规则。
+      result=await Core.translateContextBlock(Object.assign({cues:clip.cues,previousSpeech:clip.previousSpeech,bypassBoundary:clip.index===0,maxVisualWidth:48,onRefineFailure:(m)=>stats.refineFailures.push(m),onUsage:(u)=>{
         const p=Number(u&&(u.prompt_tokens??u.input_tokens))||0, c=Number(u&&(u.completion_tokens??u.output_tokens))||0;
         stats.usage.prompt+=p; stats.usage.completion+=c; stats.usage.requests++;
         const d=(u&&(u.completion_tokens_details||u.output_tokens_details))||{};
