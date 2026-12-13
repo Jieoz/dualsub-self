@@ -22,7 +22,7 @@
 
 ## 安装（加载已解压的扩展程序）
 
-当前版本 **v0.11.14**。从 [GitHub Releases](https://github.com/Jieoz/dualsub-self/releases/tag/v0.11.14) 下载 `dualsub-v0.11.14.zip` 并解压。在 `chrome://extensions` 开启开发者模式，选择「加载已解压的扩展程序」。更新时覆盖原目录，点击扩展卡片上的「重新加载」，然后刷新视频页面。已有站点配置保留。
+当前版本：**v0.11.14**。从 [GitHub Releases](https://github.com/Jieoz/dualsub-self/releases/tag/v0.11.14) 下载 `dualsub-v0.11.14.zip` 并解压。在 `chrome://extensions` 开启开发者模式，选择「加载已解压的扩展程序」。更新时覆盖原目录，点击扩展卡片上的「重新加载」，然后刷新视频页面。已有站点配置保留。
 
 ### v0.11.14 · 字幕翻译与分屏
 
