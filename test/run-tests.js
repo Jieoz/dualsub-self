@@ -633,7 +633,7 @@ test("block-v10 对多书写系统使用同一请求、parser 与时间物化路
           const hit = sent.tokens.find((t) => String(t.text).split(/\s+/).pop() === lastWord);
           return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ semanticCutsAfter: hit && sent.groups.includes(hit.id) ? [hit.id] : [] }) } }] }) };
         }
-        return { ok: true, json: async () => ({ choices: [{ message: { content: translationCoverageJson(req, (unit) => "译文-" + unit.unitId) } }] }) };
+        return { ok: true, json: async () => ({ choices: [{ message: { content: translationCoverageJson(req, (unit) => /0\.1\s*mm/.test(unit.sourceText) ? "译文-偏差只有0.1毫米" : "译文-" + unit.unitId) } }] }) };
       },
     });
     // 最后一次请求只翻译完整语义单元，原文仍逐单元完整保留。
@@ -1954,17 +1954,17 @@ test("读不完的屏必须合并相邻屏借时间，且不碰 startMs / 不越
 
 test("整句协议：超宽屏/文字远多于语音的屏首轮带原因重试，末轮照收不整 clip 回退", async () => {
   const pieces = [
-    { content: "I mean, if it takes more than triple the energy", start: 0, end: 3000, tokenStart: 0, tokenEnd: 10, semanticGroupId: "sg0" },
+    { content: "If it takes more than triple the energy", start: 0, end: 3000, tokenStart: 0, tokenEnd: 10, semanticGroupId: "sg0" },
     { content: "output", start: 3000, end: 3300, tokenStart: 10, tokenEnd: 11, semanticGroupId: "sg0" },
     { content: "of a 1500 W electric kettle just to match its boiling time.", start: 3300, end: 7400, tokenStart: 11, tokenEnd: 22, semanticGroupId: "sg0" },
   ];
   const bad = { screens: [
     { from: "u0", to: "u0", text: "我的意思是，所需能量超过" },
-    { from: "u1", to: "u1", text: "一台1500瓦电水壶输出的三倍" },
-    { from: "u2", to: "u2", text: "才能达到相同的烧水时间" } ] };
+    { from: "u1", to: "u1", text: "一台电水壶输出功率的足足三倍" },
+    { from: "u2", to: "u2", text: "才能赶上1500瓦电壶的烧水速度" } ] };
   const good = { screens: [
-    { from: "u0", to: "u1", text: "如果所需能量超过一台1500瓦" },
-    { from: "u2", to: "u2", text: "电水壶的三倍才能烧得一样快" } ] };
+    { from: "u0", to: "u1", text: "如果所需能量超过三倍" },
+    { from: "u2", to: "u2", text: "才能跟1500瓦电水壶烧得一样快" } ] };
   const wide = { screens: [
     { from: "u0", to: "u1", text: "如果所需能量超过一台1500瓦电水壶输出功率的整整三倍还多才行" },
     { from: "u2", to: "u2", text: "才能达到相同的烧水时间" } ] };
@@ -2031,6 +2031,7 @@ test("lenient 降级留下的覆盖洞必须内核自愈补翻（真机 0.4.17 c
   const out = await Core.translateSentenceScreens({ pieces, apiBaseUrl: "http://mock/v1", apiKey: "k", apiModel: "m", maxVisualWidth: 32,
     lenient: true, fetchImpl: fetchImpl2 });
   assert.strictEqual(reqs.length, 2, "检测到覆盖洞必须发起补洞请求");
+  assert.equal(JSON.parse(reqs[1].messages[1].content).sentences[0][0].text, "on the screen", "补翻必须发送缺失区间的真实原文");
   assert.ok(out.some((s) => s.from === 1 && s.to === 1 && /补/.test(s.text)), "洞区间被补上译文");
   assert.strictEqual(out.filter((s) => !String(s.text || "").trim()).length, 0, "补上后不留空白占位屏");
   // 合格输出不得多发请求
@@ -2157,20 +2158,20 @@ test("整句翻译：模型可把多个英文 piece 合成一屏，中文不再�
       if (sent.tokens) {
         const cut = sent.tokens.find(t => t.text === "electric");
         assert.ok(sent.groups.includes(cut.id));
-        return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ semanticCutsAfter: [cut.id] }) } }] }) };
+        return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ semanticCutsAfter: [sent.tokens.find(t => t.text === "gusto").id, cut.id] }) } }] }) };
       }
       const ids = sent.sentences.flat().map((p) => p.id);
-      return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ screens: [{ from: ids[0], to: ids[ids.length - 1], text: "供电根本带不动电热水壶" }] }) } }] }) };
+      return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ screens: [{ from: ids[0], to: ids[0], text: "供电能力太弱" },{ from: ids[1], to: ids.at(-1), text: "用电热水壶不划算" }] }) } }] }) };
     },
   });
   assert.ok(Array.isArray(sent.sentences) && typeof sent.maxChars === "number", "请求按整句发送并给出每屏字数上限");
   assert.equal(sent.sentences.length, 1);
   assert.ok(sent.sentences[0].some((piece, i, a) => /electric$/.test(piece.text) && /^kettles/.test(a[i + 1]?.text)));
-  assert.strictEqual(out.units.length, 1, "两个 piece 合成一屏");
-  assert.strictEqual(out.units[0].translation, "供电根本带不动电热水壶");
+  assert.strictEqual(out.units.length, 2, "后两个 piece 合成一屏");
+  assert.strictEqual(out.units[1].translation, "用电热水壶不划算");
   assert.strictEqual(out.units[0].startMs, 47680, "startMs 取首个 piece 的词级时间");
-  assert.strictEqual(out.units[0].endMs, 51920);
-  assert.ok(/electric kettles worth it/.test(out.units[0].originalText), "原文行同步合并");
+  assert.strictEqual(out.units[1].endMs, 51920);
+  assert.ok(/electric kettles worth it/.test(out.units[1].originalText), "原文行同步合并");
 });
 
 test("整句协议优先合并同一意思和共用结论的短项，独立陈述不按字数强并", () => {
@@ -2251,7 +2252,7 @@ test("parseScreenCoverageResponse 结构缺口降级补空屏，不再连坐整�
 });
 
 test("提示词改变显示形态必须伴随缓存契约升版", () => {
-  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v24");
+  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v25");
   assert.ok(!/每屏译文以句号/.test(Core.DEFAULT_SYSTEM_PROMPT), "提示词不得同时要求写句号又禁止句号");
   // 2026-10-01 真轨：示例里把 "I could get my hands on" 写成「烧水的速度还比炉灶快得多」，
   // 等于教模型臆造；ds-40-r1001 出现「也就是在北美这边」「至于测试结果，稍后再看」。
@@ -3905,12 +3906,14 @@ asyncTest("makeAdaptiveGate run 受 cap 约束：429 后在途峰值下降", asy
     assert.strictEqual(Core.buildSrt([{ startMs: 0, endMs: 1000, originalText: "source" }], { mode: "bilingual_orig_top", requireTranslations: true }), "");
   });
 
-  test("isolated 导出与原生字幕隐藏契约：block renderUnits 是导出权威，原文/译文时间轴独立", () => {
+  test("isolated 导出与原生字幕隐藏契约：原文、译文和导出共用 renderUnits 时间窗", () => {
     const src = fs.readFileSync(path.join(ROOT, "isolated.js"), "utf8");
     assert.match(src, /rebuildRenderTimeline\(\);[\s\S]*?var realUnits = state\.renderUnits\.filter[\s\S]*?var allTranslated = realUnits\.length > 0 && realUnits\.every/, "导出必须读取 block 渲染时间轴并检查完整译文");
     assert.match(src, /units: state\.renderUnits\.map[\s\S]*?startMs: u\.start[\s\S]*?endMs: u\.end/, "SRT 必须导出目标语言独立时间单元");
     assert.match(src, /function updateNativeCaptionVisibility[\s\S]*?!config\.enabled \|\| !state\.renderer[\s\S]*?classList\.remove\("dualsub-hide-native-captions"\)[\s\S]*?domHasDualsubText[\s\S]*?timelineHasDualsubText[\s\S]*?dualsub-hide-native-captions/, "只要 DualSub 文本层出现就必须隐藏原生字幕");
-    assert.match(src, /Core\.findCueIndexAt\(state\.cues, ms, -1\)[\s\S]*?setRendererText\(sourceText, trans/, "双语原文必须独立按源时间轴查询，不得复制译文段的粗略原文");
+    const tick = src.slice(src.indexOf("function onRenderTick()"), src.indexOf("function setRendererText("));
+    assert.match(tick, /var unit = state\.renderUnits\[unitIdx\][\s\S]*?var trans = unit\.translation[\s\S]*?var sourceText = unit\.originalText[\s\S]*?setRendererText\(sourceText, trans/, "双语两行必须取自命中的同一渲染单元");
+    assert.doesNotMatch(tick, /findCueIndexAt\(state\.cues\b/, "换屏时不得另查源 cue 导致原文提前切换或消失");
     assert.match(src, /function translateClip[\s\S]*?segmentationModeAtStart = state\.segmentationMode[\s\S]*?timelineEpoch !== state\.timelineEpoch \|\| segmentationModeAtStart !== state\.segmentationMode[\s\S]*?applyBlockUnits/, "block 写入必须用 generation/epoch/mode 拒绝 stale 结果");
   });
 
@@ -5228,6 +5231,7 @@ test("buildSrt：兼容 isolated.js 的 start/end 命名", () => {
   passed += await require("./playback-lifecycle.test.js")();
   passed += await require("./readability-quality.test.js")();
   passed += await require("./sentence-grouping.test.js")();
+  passed += await require("./quantity.test.js")();
   await Promise.all(pendingTests);
   const waitLifecycle = require("./wait-lifecycle.test.js");
   passed += waitLifecycle.total - waitLifecycle.failed;

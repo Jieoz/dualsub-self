@@ -5,7 +5,7 @@
  *  1. 接收 main.js 推来的字幕轨道清单（RPC）。
  *  2. 拉取并解析字幕（json3 / vtt），清洗时间轴。
  *  3. 调用用户配置的 OpenAI 兼容翻译 API：连续 cue block 整体翻译并由目标语言自然分屏；
- *     源、译使用独立时间轴，配合预取、缓存和失败退避重试。
+ *     同屏原文和译文共享时间窗，配合预取、缓存和失败退避重试。
  *  4. 渲染双语叠加层，跟随 <video> 的 timeupdate 显示当前 cue。
  *  5. 读写 chrome.storage.local（按 origin 存配置）。
  *  6. 与 popup 通信（chrome.runtime.onMessage）：配置变更、测试连接。
@@ -74,7 +74,7 @@
     cues: [], // 最终原文 cue（由 timelineSnapshot 的 token spans 唯一重建）
     sourceTimeline: null, // 当前轨唯一 canonical token 流；fallback/semantic/renderer/SRT 共享
     timelineSnapshot: null, // 不可变 TimelineSnapshot；所有译文提交均生成新 revision
-    segmentationMode: "block", // 连续源 cue block 整体翻译；原文与译文使用独立时间轴
+    segmentationMode: "block", // 连续源 cue block 整体翻译，双语同步换屏
     timelineEpoch: 0, // 每次整轨切换递增，拒绝旧异步翻译结果写入新分段
     requestGeneration: 0, // 视频/轨道/翻译身份变化即递增；所有异步副作用都必须持有同代快照
     requestControllers: [], // 当前代在途 fetch；身份失效时主动 abort，而非只拒绝迟到写入
@@ -1295,7 +1295,7 @@
 
   /**
    * 处理 translateContextBlock 已验证并物化的目标语言单元。
-   *  - units 非空：直接存入独立译文时间轴；
+   *  - units 非空：直接存入双语渲染时间轴；
    *  - units 空：error + 退避，交后台调度器重试；
    *    渲染层此时对该 clip 回退显原文（rebuildRenderTimeline 用 cue 铺空译文单元）。
    * 不再有「部分接受 / 缺口逐行补翻」—— 模型一步到位直接分行，代码只配时间轴。
@@ -1498,7 +1498,7 @@
   /**
    * 重建全局渲染时间轴 state.renderUnits（v0.4.0：clip 渲染单元优先、原文兜底）。
    * 按 clip 顺序遍历，每个 clip：
-   *  - 已翻好(clipUnits[idx]) → 直接使用目标语言独立渲染单元；
+   *  - 已翻好(clipUnits[idx]) → 使用已配对的原文、译文和显示时间窗；
    *  - 未翻好 → 逐条 cue 铺一个单元，原文用 cue.content、译文留空（未到时显原文 / 转「翻译中…」）。
    * 产出按 start 升序的单元数组，渲染 tick 用 findCueIndexAt 在其上二分查当前行。
    * 每个单元：{ start, end, originalText, translation, clipIdx }。
@@ -2082,9 +2082,8 @@
     // 一个小角标，知道扩展没坏、正在补。不占独立行、不加动画（低配设备友好）。
     var capRetrying = state.renderer && state.renderer.dataset.capRetrying === "1" &&
       state.clipState[unit.clipIdx] !== "done";
-    // 原文与译文是两条独立时间轴：译文可自由合并/重分屏，原文始终按当前源 cue 显示。
-    var sourceIdx = Core.findCueIndexAt(state.cues, ms, -1);
-    var sourceText = sourceIdx >= 0 && state.cues[sourceIdx] ? String(state.cues[sourceIdx].content || "") : "";
+    // 译文跨 cue 或在 cue 内换屏时，原文跟随同一屏。未翻好的单元已按源 cue 铺好。
+    var sourceText = unit.originalText || "";
     var st = state.accessError && !trans ? "failed" : state.clipState[unit.clipIdx];
     // 未翻好时的指示标记（纯函数，见 core.clipDisplayFlags，便于单测）：
     //  - 有译文 → 都 false。
@@ -2099,9 +2098,9 @@
     var failed = flags.failed;
     var pending = flags.pending;
 
-    // 命中键：单元下标 + 译文 + 状态标记。键未变 → 不动 DOM（idle 零开销）
+    // 命中键：单元下标 + 双语文本 + 状态标记。键未变 → 不动 DOM（idle 零开销）
     var stTag = pending ? "p" : failed ? "f" : capRetrying ? "r" : "";
-    var key = unitIdx + ":" + sourceIdx + ":" + (trans || "") + ":" + stTag;
+    var key = unitIdx + ":" + sourceText + ":" + (trans || "") + ":" + stTag;
     if (key === lastRenderedKey) return;
     lastRenderedKey = key;
     state.renderer.dataset.unitId = unit.unitId || "";

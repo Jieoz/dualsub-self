@@ -17,7 +17,7 @@ Object.defineProperty(v,'currentTime',{get(){return now},set(x){now=Number(x)||0
 Object.defineProperty(v,'paused',{get(){return paused}});
 if(scenario.startsWith('wait-paused-')||scenario==='wait-disable-paused')paused=true;
 v.pause=()=>{paused=true;report.pauseCalls++;if(!report.firstPauseAt)report.firstPauseAt=performance.now()-report.startedAt;v.dispatchEvent(new Event('pause'));};v.play=()=>{paused=false;report.playCalls++;report.lastPlayAt=performance.now()-report.startedAt;v.dispatchEvent(new Event('play'));v.dispatchEvent(new Event('playing'));return Promise.resolve();};
-setInterval(()=>{if(!paused)now+=.1;v.dispatchEvent(new Event('timeupdate'))},100);
+setInterval(()=>{if(!paused&&scenario!=='paired-screens')now+=.1;v.dispatchEvent(new Event('timeupdate'))},100);
 addEventListener('error',e=>report.errors.push(String(e.error||e.message)));addEventListener('unhandledrejection',e=>report.errors.push('rejection:'+String(e.reason)));
 // Netflix 回放时钟从 0.5s 起走：首句 cue 窗口是 [300ms,900ms)。新版 Chrome 解析
 // TTML→安装时间轴→等待暂停只需 ~95ms，若时钟从 0.2s 起走，暂停瞬间 ct 仍停在首句
@@ -31,7 +31,19 @@ const storageData={['dualsub:'+location.origin]:cfg};let disableAt=0,srtCancelAt
 let runtimeListener=null;window.chrome={storage:{local:{get(k,cb){setTimeout(()=>cb(storageData),0)},set(o,cb){Object.assign(storageData,o);if(disableAt&&Object.keys(o).some(k=>k.includes('cache-entry')))report.events.push({type:'cache-write-after-disable',keys:Object.keys(o),t:performance.now()-report.startedAt});if(srtCancelAt&&Object.keys(o).some(k=>k.includes('cache-entry')))report.events.push({type:'cache-write-after-srt-cancel',keys:Object.keys(o),t:performance.now()-report.startedAt});if(window.__onStorageSet)window.__onStorageSet(o);if(cb)cb()},remove(keys,cb){for(const k of [].concat(keys||[]))delete storageData[k];if(cb)cb()}}},runtime:{sendMessage(){},onMessage:{addListener(fn){runtimeListener=fn}}}};
 const nativeFetch=window.fetch.bind(window);let emptyTrackFetches=0;
 function fixtureJson3(groups){let start=0;return {events:groups.map(words=>{const duration=words.length*300,ev={tStartMs:start,dDurationMs:duration,segs:words.map((word,i)=>({utf8:word+(i+1<words.length?' ':''),tOffsetMs:i*300}))};start+=duration;return ev})}}
-const fullTrack=(['full-srt','full-srt-cancel','priority-overtake'].includes(scenario))?fixtureJson3(Array.from({length:24},(_,i)=>['unit'+i,'has','four','words'])):null;const specialTrack=fullTrack;
+const fullTrack=(['full-srt','full-srt-cancel','priority-overtake'].includes(scenario))?fixtureJson3(Array.from({length:24},(_,i)=>['unit'+i,'has','four','words'])):null;
+// Two source cues with a 300 ms gap, followed by a real 1100 ms pause.
+// The first translated screen spans the gap and ends inside the second cue.
+const pairedTrack=scenario==='paired-screens' ? fixtureJson3([
+  ['If','you','have','some','time,'],
+  ['we','can','walk','to','the','park','and','get','a','coffee.'],
+  ['What','do','you','think?'],
+]) : null;
+if(pairedTrack){
+  pairedTrack.events[1].tStartMs+=300;
+  pairedTrack.events[2].tStartMs+=1400;
+}
+const specialTrack=pairedTrack||fullTrack;
 const staleTrack=fixtureJson3([['stale','first','track']]),freshTrack=fixtureJson3([['fresh','second','track','wins']]);
 window.fetch=(u,o)=>{const url=String(u);
 // 内容级中文检测场景：轨道元数据声明 en-asr（完全绕过语言码判据），但实际内容是中文。
@@ -52,15 +64,20 @@ Promise.resolve().then(()=>{
  // 夹具必须产出与 core.js translateContextBlock **同形**的 segments，即 semantic 形状
  // （segmentId/sourceFingerprint/sourceTextHash/tokenStart/tokenEnd/translation + integrity）。
  // 这个桩曾经返回 block 形状（parseBlockTranslationResponse + materializeBlockTranslation）：
- // 写进缓存后 isolated.js 的 readVerifiedClipCache 用 materializeSemanticTranslation
+ // 写进缓存后 isolated.js 的 readVerifiedClipCache 用 materializeReadableSemanticUnits
  // 反序列化，segments 里 tokenStart/tokenEnd/sourceFingerprint 全是 null，每次都抛
  // "semantic translation coverage invalid" → 缓存被丢弃 → 重新发请求，block-cache
  // 场景因此永远看到 3 次请求而不是 2 次。错的是夹具协议，不是那些校验。
  //
- // 按 token 起始时间把 canonical token 流切成与源 cue 对齐的连续跨度。
+ // 除 paired-screens 刻意跨 cue 并在 cue 内换屏外，其余场景按 token 起点归入源 cue。
  // 真实实现是模型语义打包，夹具用 cue 边界近似即可 —— 关键是**形状**同构且满足
  // materializeSemanticTranslation 的严格契约：跨度必须单调、连续、非空、覆盖全部 token。
  function fixtureSemanticSpans(timeline,cues){
+  if(pairedTrack)return [
+   {start:0,end:11,translation:'有空的话我们可以走去公园'},
+   {start:11,end:15,translation:'再喝杯咖啡'},
+   {start:15,end:19,translation:'你觉得呢？'},
+  ];
   const tokens=timeline.tokens||[],spans=[];
   for(let i=0;i<tokens.length;i++){
    let ci=0;for(let k=0;k<cues.length;k++){if(Number(cues[k].start||0)<=tokens[i].startMs)ci=k}
@@ -70,7 +87,21 @@ Promise.resolve().then(()=>{
   }
   return spans;
  }
- Core.translateContextBlock=async opts=>{const call=calls++;report.events.push({type:'translation-start',call,t:performance.now()-report.startedAt,count:opts.cues.length,first:opts.cues[0]&&opts.cues[0].content,mode:'block'});if(scenario==='seek-race'&&call===0)setTimeout(()=>{v.currentTime=7.4},60);const delay=scenario==='full-srt-cancel'?900:(scenario==='block-long-fallback'?10000:(scenario==='disable-inflight'?900:(scenario==='config-race'?500:(scenario==='priority-overtake'?500:180))));await new Promise(r=>setTimeout(r,delay));if(opts.signal&&opts.signal.aborted){report.events.push({type:'translation-aborted',call,t:performance.now()-report.startedAt});throw new DOMException('Aborted','AbortError')}if(scenario==='block-failure'||scenario==='wait-deadlock')throw new Error('fixture block failure');const defaultLine=scenario==='config-race'?(opts.apiModel==='fixture-model-b'?'新模型译文':'旧模型译文'):'对应的完整译文';const map={"If you're a human person":"我先说明一点","one of those things you're going to want to do with":"这是我能找到的最便宜转接器","some regularity is boil water We do it for lots of reasons":"它仍顺利支持了通宵测试中的所有设备","from cooking to cleaning and disinfecting":"从烹饪到清洁和消毒"};const lines=opts.cues.map(c=>scenario==='config-race'?defaultLine:(map[c.content]||defaultLine));if(opts.onUsage)opts.onUsage({prompt_tokens:10,completion_tokens:4,total_tokens:14});if(!opts.cues.length){report.events.push({type:'translation-ready',call,t:performance.now()-report.startedAt,lines});return {segments:[],units:[]}}const timeline=Core.buildCanonicalTokenTimeline(opts.cues);const segments=fixtureSemanticSpans(timeline,opts.cues).map((span,index)=>{const segment={segmentId:'b'+index,sourceFingerprint:timeline.sourceFingerprint,sourceTextHash:Core.hashCacheIdentity(Core.joinRestoredWords(timeline.tokens.slice(span.start,span.end).map(t=>t.text))),tokenStart:span.start,tokenEnd:span.end,translation:lines[span.cueIdx]||lines[0]||defaultLine};segment.integrity=Core.semanticSegmentIntegrity(segment);return segment});const units=Core.materializeSemanticTranslation(segments,opts.cues,{tokens:timeline,maxVisualWidth:opts.maxVisualWidth});report.events.push({type:'translation-ready',call,t:performance.now()-report.startedAt,lines});return {segments,units}};
+ Core.translateContextBlock=async opts=>{const call=calls++;report.events.push({type:'translation-start',call,t:performance.now()-report.startedAt,count:opts.cues.length,first:opts.cues[0]&&opts.cues[0].content,mode:'block'});if(scenario==='seek-race'&&call===0)setTimeout(()=>{v.currentTime=7.4},60);const delay=scenario==='full-srt-cancel'?900:(scenario==='block-long-fallback'?10000:(scenario==='disable-inflight'?900:(scenario==='config-race'?500:(scenario==='priority-overtake'?500:180))));await new Promise(r=>setTimeout(r,delay));if(opts.signal&&opts.signal.aborted){report.events.push({type:'translation-aborted',call,t:performance.now()-report.startedAt});throw new DOMException('Aborted','AbortError')}if(scenario==='block-failure'||scenario==='wait-deadlock')throw new Error('fixture block failure');const defaultLine=scenario==='config-race'?(opts.apiModel==='fixture-model-b'?'新模型译文':'旧模型译文'):'对应的完整译文';const map={"If you're a human person":"我先说明一点","one of those things you're going to want to do with":"这是我能找到的最便宜转接器","some regularity is boil water We do it for lots of reasons":"它仍顺利支持了通宵测试中的所有设备","from cooking to cleaning and disinfecting":"从烹饪到清洁和消毒"};const lines=opts.cues.map(c=>scenario==='config-race'?defaultLine:(map[c.content]||defaultLine));if(opts.onUsage)opts.onUsage({prompt_tokens:10,completion_tokens:4,total_tokens:14});if(!opts.cues.length){report.events.push({type:'translation-ready',call,t:performance.now()-report.startedAt,lines});return {segments:[],units:[]}}
+  const timeline=Core.buildCanonicalTokenTimeline(opts.cues);
+  const segments=fixtureSemanticSpans(timeline,opts.cues).map((span,index)=>{
+   const source=Core.joinRestoredWords(timeline.tokens.slice(span.start,span.end).map(t=>t.text));
+   const segment={segmentId:'b'+index,sourceFingerprint:timeline.sourceFingerprint,
+    sourceTextHash:Core.hashCacheIdentity(source),tokenStart:span.start,tokenEnd:span.end,
+    translation:span.translation||lines[span.cueIdx]||lines[0]||defaultLine};
+   segment.integrity=Core.semanticSegmentIntegrity(segment);
+   return segment;
+  });
+  // Match the production cache path, including merges, gap bridging and timing.
+  const units=Core.materializeReadableSemanticUnits(segments,opts.cues,{tokens:timeline,maxVisualWidth:opts.maxVisualWidth});
+  report.events.push({type:'translation-ready',call,t:performance.now()-report.startedAt,lines:segments.map(s=>s.translation)});
+  return {segments,units};
+ };
  // 播放器与原生字幕容器的选择器取自**生产**适配表，不在 fixture 里另写一份
 const AD=Core.SITE_ADAPTERS[SITE];
 function capturePaint(sampleType){const o=document.querySelector('.dualsub-orig'),z=document.querySelector('.dualsub-trans'),renderer=document.querySelector('.dualsub-renderer'),player=document.querySelector(AD.playerSelector),nativeCaption=document.querySelector(AD.nativeCaptionSelector),pb=player?player.getBoundingClientRect():null,ob=o?o.getBoundingClientRect():null,zb=z?z.getBoundingClientRect():null,ocs=o?getComputedStyle(o):null,zcs=z?getComputedStyle(z):null,rcs=renderer?getComputedStyle(renderer):null;const x={t:performance.now()-report.startedAt,sampleType:sampleType||'mutation',at:now,orig:o?o.textContent:'',trans:z?z.textContent:'',paused,nativeHidden:player?player.classList.contains('dualsub-hide-native-captions'):false,nativeDisplay:nativeCaption?getComputedStyle(nativeCaption).display:'',playerLeft:pb?pb.left:0,playerRight:pb?pb.right:0,playerTop:pb?pb.top:0,playerBottom:pb?pb.bottom:0,origLeft:ob?ob.left:0,origRight:ob?ob.right:0,origTop:ob?ob.top:0,origBottom:ob?ob.bottom:0,transLeft:zb?zb.left:0,transRight:zb?zb.right:0,transTop:zb?zb.top:0,transBottom:zb?zb.bottom:0,baseFontPx:rcs?parseFloat(rcs.getPropertyValue('--ds-fontsize'))||22:22,origFontPx:ocs?parseFloat(ocs.fontSize):0,transFontPx:zcs?parseFloat(zcs.fontSize):0,unitId:renderer&&renderer.dataset.unitId||'',tokenStart:renderer&&Number(renderer.dataset.tokenStart),tokenEnd:renderer&&Number(renderer.dataset.tokenEnd),sourceFingerprint:renderer&&renderer.dataset.sourceFingerprint||''};const p=report.paints.at(-1);if(!p||Object.keys(x).some(k=>k!=='t'&&p[k]!==x[k]))report.paints.push(x)};new MutationObserver(()=>capturePaint('mutation')).observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true});setInterval(()=>capturePaint('periodic'),50);
@@ -98,6 +129,45 @@ if(scenario==='spa-switch-stale'){setTimeout(()=>{
   report.events.push({type:'spa-url-switch',t:report.switchAt});
   history.replaceState(null,'','/watch?scenario='+scenario+'&v=fixture-other');
 },900)}};document.body.appendChild(s);
+ if(pairedTrack){
+  // Wait for the real first-translation resume, including on replay from cache.
+  const resume=()=>new Promise(resolve=>v.addEventListener('playing',resolve,{once:true}));
+  const snapshot=()=>new Promise(resolve=>runtimeListener({type:'export-srt'},null,resolve));
+  (async()=>{
+   await resume();
+   report.coldSrt=await snapshot();
+   for(const phase of ['cold','cached']){
+    if(phase==='cached'){
+     for(const id of ['fixture-other','fixture-video']){
+      const ready=resume();
+      sendManifest(id);
+      await ready;
+      if(id==='fixture-other')report.awayVideoId=(await snapshot()).videoId;
+     }
+    }
+    // Pause renders synchronously at the chosen media time, independent of wall time.
+    for(const at of [.2,1.6,2,3.599,3.6,4.8,5.9,7.1]){
+     now=at;
+     v.pause();
+     capturePaint(phase);
+     v.play();
+    }
+    // Seek back from silence while paused. Wait for production seek debounce to repaint.
+    v.pause();
+    v.dispatchEvent(new Event('seeking'));
+    v.currentTime=2;
+    v.dispatchEvent(new Event('seeked'));
+    const deadline=performance.now()+1500;
+    while(!document.querySelector('.dualsub-renderer')?.dataset.unitId && performance.now()<deadline)
+     await new Promise(resolve=>setTimeout(resolve,20));
+    capturePaint(phase+'-seek');
+    v.play();
+   }
+   report.exportSrt=await snapshot();
+   runtimeListener({type:'get-state'},null,r=>{report.apiUsage=r.apiUsage;report.segmentationMode=r.segmentationMode;report.finished=true});
+  })().catch(e=>{report.errors.push(e.stack||String(e));report.finished=true});
+  return;
+ }
  if(['full-srt','full-srt-cancel'].includes(scenario))setTimeout(()=>{runtimeListener&&runtimeListener({type:'prepare-full-srt',confirmed:true},null,r=>{report.fullSrtStarted=r;report.events.push({type:'full-srt-started',response:r,t:performance.now()-report.startedAt})})},850);if(scenario==='full-srt-cancel')setTimeout(()=>{srtCancelAt=performance.now()-report.startedAt;runtimeListener&&runtimeListener({type:'cancel-full-srt'},null,r=>{report.fullSrtCancelled=r;report.events.push({type:'full-srt-cancelled',response:r,t:performance.now()-report.startedAt})})},1150);
  if(scenario==='priority-overtake'){let phase=0;const orch=setInterval(()=>{const evs=report.events;if(phase===0){const blockRan=evs.some(e=>e.type==='translation-start'&&e.mode==='block');if(blockRan&&report._gateRunning===0){phase=1;runtimeListener&&runtimeListener({type:'prepare-full-srt',confirmed:true},null,r=>{report.fullSrtStarted=r;report.events.push({type:'full-srt-started',response:r,t:performance.now()-report.startedAt})});}}else if(phase===1){if(report._gateRunning>=1){phase=2;report.events.push({type:'priority-seek',t:performance.now()-report.startedAt,at:20});v.dispatchEvent(new Event('seeking'));v.dispatchEvent(new Event('seeked'));now=20;clearInterval(orch);}}},20);setTimeout(()=>clearInterval(orch),8000);}if(scenario==='config-race')setTimeout(()=>{report.events.push({type:'config-switch',t:performance.now()-report.startedAt});runtimeListener&&runtimeListener({type:'set-config',config:{apiModel:'fixture-model-b'}},null,r=>report.events.push({type:'config-response',response:r,t:performance.now()-report.startedAt}))},430);if(scenario==='source-lang-chinese')setTimeout(()=>{report.events.push({type:'config-switch',t:performance.now()-report.startedAt});runtimeListener&&runtimeListener({type:'set-config',config:{sourceLang:'zh-Hans'}},null,r=>report.events.push({type:'config-response',response:r,t:performance.now()-report.startedAt}))},900);
 if(scenario==='zh-content-en-code')setTimeout(()=>{let n=0;const poll=setInterval(()=>{n++;if(n>6){clearInterval(poll);return}report.events.push({type:'manifest-repoll',n,t:performance.now()-report.startedAt});

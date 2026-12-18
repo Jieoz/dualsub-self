@@ -118,7 +118,9 @@ function makeMockFetch(stats, opts) {
     if (stats.reqBytes) { stats.reqBytes.translate.n++; stats.reqBytes.translate.body += JSON.stringify(payload).length;
       stats.reqBytes.translate.sys += ((body.messages&&body.messages[0]&&body.messages[0].content)||"").length; }
     const pieces=(payload.sentences||[]).flat();
-    const screens=pieces.map((p,i)=>({from:p.id,to:p.id,text:structuralMockZh(i)}));
+    // The structural translator must echo the fixture's measurements in the same piece.
+    const screens=pieces.map((p,i)=>({from:p.id,to:p.id,text:structuralMockZh(i) +
+      (p.text.match(/[+-]?\d[\d,.]*\s*-?\s*(?:°\s*[CF]|%|[a-z]+(?:\/[a-z]+)?)/gi)||[]).map(s=>' 读数'+s).join('')}));
     const content=JSON.stringify({screens}),t0=Date.now(),thinkMs=REASON_MS+content.length*PER_CHAR_MS;
     return new Promise(resolve=>setTimeout(()=>{stats.requestMs.push(Date.now()-t0);resolve({ok:true,status:200,json:async()=>({choices:[{message:{content}}]}),text:async()=>""})},thinkMs));
   };
