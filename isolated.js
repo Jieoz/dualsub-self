@@ -112,6 +112,7 @@
     listeners: [], // 已绑定的监听器 [{target,type,fn}]，teardown 时统一解绑
     lastHitCueIdx: -1, // 上次命中的全局 cue 下标（findCueIndexAt 的 O(1) 提示）
     lastPrefetchMs: -1e9, // 上次 prefetch 的播放位置（节流）
+    currentClipIdx: 0, // 当前播放位置所在 clip（重试调度按距离排优先级）
     seeking: false, // 进度条拖动中（防抖期间不渲染/不预取目标外位置）
     waitPausedByUs: false,
     waitPausedVideo: null, // 暂停所有权只属于真正被 pause 成功的元素，不随 DOM 查询漂移
@@ -1132,6 +1133,7 @@
 
     var idx = clipIdxAt(ms);
     if (idx === -1) idx = 0;
+    state.currentClipIdx = idx;
 
     // 当前段剩余播放时间（段末 endMs - 当前播放位置）。接近段尾时 planPrefetch 自动多预取一段，
     // 追平被网关限速拖慢的窗口。endMs 取不到时用 clip 末条 cue 的 end 兜算。
@@ -1215,20 +1217,22 @@
     // 原先 failed 在入口直接 return，那 32 秒字幕就永久没了 —— 用户重新播到那里也
     // 不会重试，只能改配置（config 变更处会清 error/failed 态）才恢复。
     //
-    // priority 100 = prefetchAround 里的 plan[0]，即用户当前播放位置。用户人在这一段
-    // 上，就是最明确的「再试一次」信号。后台预取（优先级 10/60）仍然尊重 failed 终态，
-    // 不会拿失败块反复冲击网关。
+    // priority 100 = 当前播放位置，60 = 下一块（播放马上追上）。这两档就是最明确的
+    // 「再试一次」信号：只等播到当前块才复活已经太晚，观众会先看到一整块「翻译失败」。
+    // 远端预取（10/30）仍尊重 failed 终态，不拿失败块反复冲击网关。
     //
-    // 但机会必须限次：预取循环每 1.5s 就跑一轮，plan[0] 一直是当前块，无条件重置会
-    // 变成不受退避约束的无限重试 —— 正是「更深的窗口必须配合并发上限，否则 429 →
-    // 退避 → 更卡」要避免的。所以每块只给一次复活，用 clipRevived 记账。
+    // 但机会必须限次：预取循环每 1.5s 就跑一轮，无条件重置会变成不受退避约束的
+    // 无限重试 —— 正是「更深的窗口必须配合并发上限，否则 429 → 退避 → 更卡」要
+    // 避免的。v0.11.15 起由 backoff.tryRevive 把关：最多 3 次、间隔 45s 起翻倍、
+    // 每次只返还 2 次尝试额度。旧版每块只给一次且全量 reset，接口抖动稍久就
+    // 永久留洞（2026-12-18 实测：前段正常、1:22 后持续「翻译中/翻译失败」）。
+    // clipRevived 保留记账（次数），与 clipBackoff 同生命周期。
     if (state.clipState[idx] === "failed") {
-      if (state.accessError || priority !== 100) return;
+      if (state.accessError || !(priority >= 60)) return;
       // API 未配全时复活无意义，避免无效重试 spam 警告；配齐 config 后 set-config 会清态并自动重试
       if (!config.apiBaseUrl || !config.apiModel || !config.apiKey) return;
-      if (state.clipRevived[idx]) return;
-      state.clipRevived[idx] = true;
-      getBackoff(idx).reset();
+      if (!getBackoff(idx).tryRevive()) return;
+      state.clipRevived[idx] = (state.clipRevived[idx] || 0) + 1;
       state.clipState[idx] = undefined;
     }
 
@@ -1270,10 +1274,11 @@
         requestRender();
         return;
       }
-      ensureGate().reportError(Core.errorKind(e));
+      var kind = Core.errorKind(e);
+      ensureGate().reportError(kind);
       console.warn("[dualsub] clip", idx, "翻译失败：", e && e.message, "→ 退避重试");
       state.clipState[idx] = "error";
-      backoff.fail();
+      backoff.fail(Date.now(), kind); // 429 退最久、timeout 次之，避免限流期反复冲击
       ensureRetryScheduler();
     } finally {
       // 无论是否换代，inflight 都必须复位：它是「本次调用是否在跑」的互斥标记，不是世代状态。
@@ -1441,22 +1446,38 @@
    * 直到成功(done)或达 maxFails(failed 终态)。只在有 error clip 时活跃，全 done 时停。
    */
   function retryTick() {
-    var anyError = false;
+    // 先收集候选再按「距当前播放位置」排序：当前/下一块的重试必须排在远端
+    // 预取失败块前面入 gate 队列，否则并发额度被远处块占满，播放追上时
+    // 当前块还在排队（观众看到的正是持续「翻译中…」）。
+    var candidates = [];
     for (var ci in state.clipState) {
-      if (state.clipState[ci] !== "error") continue;
+      var st = state.clipState[ci];
+      if (st !== "error" && st !== "failed") continue;
       var idx = parseInt(ci, 10);
       // 没配 API 的 error 不是瞬态错误，不重试也不让调度器为它空转
-      if (!config.apiBaseUrl || !config.apiModel) continue;
-      var backoff = getBackoff(idx);
-      if (backoff.stopped) {
-        state.clipState[idx] = "failed"; // 达 maxFails：终态，UI 标「翻译失败」
+      if (!config.apiBaseUrl || !config.apiModel || !config.apiKey) continue;
+      var priority = Core.retryPriority(idx, state.currentClipIdx || 0);
+      // failed 只在播放接近（当前/下一块）时才有复活资格，远端保持终态；
+      // 复活次数耗尽的也不再进候选，否则调度器为它永久空转。
+      if (st === "failed" && (priority < 60 || getBackoff(idx).revives >= 3)) continue;
+      candidates.push({ idx: idx, priority: priority });
+    }
+    candidates.sort(function (a, b) { return b.priority - a.priority || a.idx - b.idx; });
+    var anyError = false;
+    for (var i = 0; i < candidates.length; i++) {
+      var c = candidates[i];
+      var backoff = getBackoff(c.idx);
+      if (state.clipState[c.idx] === "error" && backoff.stopped) {
+        state.clipState[c.idx] = "failed"; // 达 maxFails：终态，UI 标「翻译失败」
         rebuildRenderTimeline();
         requestRender();
         continue;
       }
       anyError = true;
-      if (backoff.shouldTry() && !state.clipInflight[idx]) {
-        translateClip(idx); // 异步，不 await；重入由 clipInflight 互斥
+      if (!state.clipInflight[c.idx] && (state.clipState[c.idx] === "failed" || backoff.shouldTry())) {
+        // failed 的复活限次/冷却在 translateClip 入口由 tryRevive 把关；
+        // 未到复活冷却时它直接 return，下一 tick 再评估，不产生请求。
+        translateClip(c.idx, c.priority); // 异步，不 await；重入由 clipInflight 互斥
       }
     }
     if (!anyError) stopRetryScheduler(); // 没有可重试的 error clip → 停循环省 CPU

@@ -4816,37 +4816,71 @@
   /**
    * 造一个退避控制器（每个 clip 一个）。
    *  - shouldTry(now): 是否允许此刻发起翻译（未到下次允许时间且未超上限）。
-   *  - fail(now): 记一次失败，指数退避下次允许时间，超 maxFails 永久停。
-   *  - reset(): 用户改配置/手动重试时恢复。
+   *  - fail(now, kind): 记一次失败，指数退避下次允许时间，超 maxFails 进入 stopped。
+   *    kind 区分退避强度：429 限流退得最久（继续冲击只会延长限流），timeout 次之，
+   *    other（网络瞬断/空响应等）按基础退避，尽快恢复。
+   *  - tryRevive(now): stopped 后「播放追上」时的限次复活。不是无条件 reset：
+   *    最多 maxRevives 次，相邻复活间隔指数拉长（reviveBaseMs 起翻倍），且复活只
+   *    返还 reviveBudget 次尝试额度而非整轮 maxFails —— 接口持续故障时总请求量有界，
+   *    不会因预取循环每 1.5s 跑一轮就变成 429 风暴；接口恢复后当前块能立刻自愈。
+   *  - reset(): 用户改配置/翻译成功时全量恢复（含复活记账清零）。
    */
   function makeBackoff(opts) {
     opts = opts || {};
     var maxFails = opts.maxFails != null ? opts.maxFails : 4;
     var baseMs = opts.baseMs != null ? opts.baseMs : 2000;
     var maxMs = opts.maxMs != null ? opts.maxMs : 60000;
+    var maxRevives = opts.maxRevives != null ? opts.maxRevives : 3;
+    var reviveBaseMs = opts.reviveBaseMs != null ? opts.reviveBaseMs : 45000;
+    var reviveBudget = opts.reviveBudget != null ? opts.reviveBudget : 2;
     var fails = 0;
     var nextAt = 0;
     var stopped = false;
+    var stoppedAt = 0;
+    var revives = 0;
+    var lastReviveAt = 0;
     return {
       shouldTry: function (now) {
         now = now != null ? now : Date.now();
         if (stopped) return false;
         return now >= nextAt;
       },
-      fail: function (now) {
+      fail: function (now, kind) {
         now = now != null ? now : Date.now();
         fails++;
         if (fails >= maxFails) {
           stopped = true;
+          stoppedAt = now;
           return;
         }
-        var delay = Math.min(maxMs, baseMs * Math.pow(2, fails - 1));
+        var mult = kind === "429" ? 4 : kind === "timeout" ? 2 : 1;
+        var cap = kind === "429" ? maxMs * 4 : maxMs;
+        var delay = Math.min(cap, baseMs * mult * Math.pow(2, fails - 1));
         nextAt = now + delay;
+      },
+      tryRevive: function (now) {
+        now = now != null ? now : Date.now();
+        if (!stopped) return false;
+        if (revives >= maxRevives) return false;
+        // 首次复活也要距进入 stopped 有一个冷却窗：刚被 429 打停的块立刻复活
+        // 等于没退避。之后每次复活间隔翻倍。
+        var since = revives === 0 ? stoppedAt : lastReviveAt;
+        var waitMs = reviveBaseMs * Math.pow(2, revives);
+        if (now - since < waitMs) return false;
+        revives++;
+        lastReviveAt = now;
+        stopped = false;
+        fails = Math.max(0, maxFails - reviveBudget);
+        nextAt = now;
+        return true;
       },
       reset: function () {
         fails = 0;
         nextAt = 0;
         stopped = false;
+        stoppedAt = 0;
+        revives = 0;
+        lastReviveAt = 0;
       },
       get fails() {
         return fails;
@@ -4854,7 +4888,28 @@
       get stopped() {
         return stopped;
       },
+      get revives() {
+        return revives;
+      },
+      get nextAt() {
+        return nextAt;
+      },
     };
+  }
+
+  /**
+   * 重试优先级：按 clip 与当前播放位置的距离给分。
+   * 当前块 100、下一块 60（播放马上追上，必须赶在观众看到前翻好）、
+   * 再下一块 30、其余远端预取 10；已播过的块（距离为负）给 5，
+   * 只在空闲时补，不与当前/即将播放的块抢并发额度。
+   */
+  function retryPriority(clipIdx, currentIdx) {
+    var d = clipIdx - currentIdx;
+    if (d === 0) return 100;
+    if (d === 1) return 60;
+    if (d === 2) return 30;
+    if (d > 2) return 10;
+    return 5;
   }
   /* ---------------------------------------------------------------
    * 9. 运行时占用优化：二分查找当前 cue + cue→clip 映射
@@ -5284,6 +5339,7 @@
     siteAdapterFor: siteAdapterFor,
     pageVideoId: pageVideoId,
     makeBackoff: makeBackoff,
+    retryPriority: retryPriority,
     joinUrl: joinUrl,
     findCueIndexAt: findCueIndexAt,
     clipDisplayFlags: clipDisplayFlags,

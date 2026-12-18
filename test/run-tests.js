@@ -2500,7 +2500,7 @@ test("时间派生异常产生的过短屏由合并层兜住，不会上屏", ()
     "合并后每屏 startMs 必须来自某个原始屏（红线：start 不许新造）");
 });
 
-test("failed 块在用户播到时可复活一次，且只有一次", () => {
+test("failed 块在播放接近时可限次复活（v0.11.15：当前/下一块、最多3次）", () => {
   // 退避预算 maxFails=6 / base 2s / max 30s：6 次全超时要 10.5 分钟才耗尽（合理），
   // 但 6 次快速失败（网关 429 立即返回、网络瞬断）只要 90 秒就把整块打成 failed。
   // 原先 failed 在 translateClip 入口无条件 return —— 那 32 秒字幕永久没了，用户
@@ -2522,11 +2522,10 @@ test("failed 块在用户播到时可复活一次，且只有一次", () => {
   // 复活受两道限制：priority 100 + 每块一次
   const revivalAt = body.indexOf('state.clipState[idx] === "failed"');
   assert.ok(revivalAt > 0, "必须显式处理 failed 复活");
-  const revival = body.slice(revivalAt, revivalAt + 400);
-  assert.match(revival, /priority !== 100/, "只有用户当前播放位置能触发复活");
-  assert.match(revival, /clipRevived\[idx\]/, "复活必须限次，否则变无限重试");
-  assert.ok(revival.indexOf("clipRevived[idx] = true") > 0, "必须记账已用掉的机会");
-  assert.match(revival, /\.reset\(\)/, "复活要重置退避预算");
+  const revival = body.slice(revivalAt, revivalAt + 600);
+  assert.match(revival, /priority >= 60/, "当前块(100)与下一块(60)能触发复活，远端预取不能");
+  assert.match(revival, /tryRevive\(\)/, "复活限次/冷却由 backoff.tryRevive 把关");
+  assert.match(revival, /clipRevived\[idx\] = \(state\.clipRevived\[idx\] \|\| 0\) \+ 1/, "复活次数必须记账");
 
   // clipRevived 的生命周期必须与 clipBackoff 一一对应，否则换轨/换配置后记账残留
   const backoffResets = iso.split("state.clipBackoff = {}").length - 1;
@@ -2853,6 +2852,48 @@ test("makeBackoff 连续失败 N 次后停止自动重试", () => {
   bo.fail(now + 5000); // fail 3 → 达上限停止
   assert.ok(bo.stopped, "应进入停止态");
   assert.ok(!bo.shouldTry(now + 1e9), "停止后永远不重试");
+});
+
+test("makeBackoff tryRevive：限次+冷却+只返还部分额度（v0.11.15）", () => {
+  const bo = Core.makeBackoff({ maxFails: 6, baseMs: 2000, maxMs: 30000 });
+  let now = 0;
+  for (let i = 0; i < 6; i++) { bo.fail(now); now += 60000; }
+  assert.ok(bo.stopped, "达 maxFails 进入 stopped");
+  const stoppedAt = now - 60000;
+  assert.ok(!bo.tryRevive(stoppedAt + 1000), "刚停的块冷却窗内不许复活（防 429 风暴）");
+  assert.ok(bo.tryRevive(stoppedAt + 45000), "冷却后首次复活");
+  assert.ok(!bo.stopped && bo.shouldTry(stoppedAt + 45000), "复活后立即可试");
+  // 只返还 2 次额度：再失败 2 次又停，而不是整轮 6 次
+  bo.fail(stoppedAt + 45000); bo.fail(stoppedAt + 50000);
+  assert.ok(bo.stopped, "复活额度耗尽再次停止");
+  assert.ok(!bo.tryRevive(stoppedAt + 60000), "第二次复活间隔翻倍（90s）未到不许");
+  assert.ok(bo.tryRevive(stoppedAt + 45000 + 90000), "间隔到后第二次复活");
+  bo.fail(stoppedAt + 200000); bo.fail(stoppedAt + 200000);
+  assert.ok(bo.tryRevive(stoppedAt + 45000 + 90000 + 180000), "第三次复活");
+  bo.fail(stoppedAt + 400000); bo.fail(stoppedAt + 400000);
+  assert.ok(bo.stopped);
+  assert.ok(!bo.tryRevive(stoppedAt + 1e9), "最多 3 次复活，耗尽后永久终态");
+  bo.reset();
+  assert.equal(bo.revives, 0, "reset 清复活记账");
+});
+
+test("makeBackoff fail 区分 kind：429 退最久、timeout 次之（v0.11.15）", () => {
+  const mk = () => Core.makeBackoff({ maxFails: 6, baseMs: 2000, maxMs: 30000 });
+  const a = mk(); a.fail(0, "other");
+  const b = mk(); b.fail(0, "timeout");
+  const c = mk(); c.fail(0, "429");
+  assert.equal(a.nextAt, 2000);
+  assert.equal(b.nextAt, 4000);
+  assert.equal(c.nextAt, 8000);
+  assert.ok(c.nextAt > b.nextAt && b.nextAt > a.nextAt, "退避强度 429 > timeout > other");
+});
+
+test("retryPriority：当前>下一块>再下一块>远端>已播过（v0.11.15）", () => {
+  assert.equal(Core.retryPriority(5, 5), 100);
+  assert.equal(Core.retryPriority(6, 5), 60);
+  assert.equal(Core.retryPriority(7, 5), 30);
+  assert.equal(Core.retryPriority(10, 5), 10);
+  assert.equal(Core.retryPriority(3, 5), 5);
 });
 
 test("makeBackoff reset 恢复（模拟用户手动重试）", () => {
