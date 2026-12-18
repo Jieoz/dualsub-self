@@ -26,6 +26,17 @@ function assertCoverage(result, count) {
 }
 async function verify() {
   const cases = [
+    ["long two-cue sentence must advance on the recorded source clock even in lenient mode", async () => {
+      const cues = retainedFirstSentence();
+      let calls = 0;
+      const result = await Core.translateContextBlock({ ...options, cues, lenient: true, bypassBoundary: true,
+        fetchImpl: async () => response({ screens: ++calls === 1 ? [{from:"u0",to:"u1",text:"整句话提前出现"}] :
+          [{from:"u0",text:"这是液滴"},{from:"u1",text:"在正常大气中撞击硬表面的样子"}] }) });
+      assert.equal(calls, 2);
+      assert.equal(result.units.length, 2);
+      assert.equal(result.units[1].startMs, cues[1].tokens[0].start);
+      assert.deepEqual(Core.materializeReadableSemanticUnits(result.segments, cues, { requireIntegrity:true }), result.units);
+    }],
     ["short sentence budgets use the full spoken span across optional pieces", async () => {
       const pieces = [
         { content: "I", start: 20480, end: 20560 }, { content: "don't know.", start: 20560, end: 20960 },
@@ -104,7 +115,7 @@ async function verify() {
         const screens = [];
         for (let i = 0; i < pieces.length; i++) {
           const list = first >= 0 && i === first && last > first;
-          screens.push({ from: pieces[i].id, to: pieces[list ? last : i].id, text: list ? "车漆、发动机、装饰，样样顶尖" : "字幕" + i });
+          screens.push({ from: pieces[i].id, to: pieces[list ? last : i].id, text: list ? "车漆、发动机、装饰，样样顶尖" : /0\.1\s*mm/.test(pieces[i].text) ? "偏差0.1毫米" : "字幕" + i });
           if (list) i = last;
         }
         return response({ screens });
@@ -124,7 +135,8 @@ async function verify() {
       let calls = 0, payload;
       const result = await Core.translateContextBlock({ ...options, cues, bypassBoundary: true, fetchImpl: async (_url, req) => {
         calls++; payload = JSON.parse(JSON.parse(req.body).messages[1].content);
-        return response({ screens: [{ from: "u0", to: "u1", text: "这是一滴液体在正常大气中撞击硬表面的样子" }] });
+        assert.equal(payload.maxTo.u0, "u0");
+        return response({ screens: [{ from: "u0", text: "看看一滴液体" }, { from: "u1", text: "在正常大气中撞击硬表面的样子" }] });
       } });
       assert.equal(calls, 1);
       assert.deepEqual(payload.sentences.flat(), [
@@ -133,8 +145,10 @@ async function verify() {
       ]);
       assert.equal(payload.sentences.length, 1, "cue boundary must not invent a sentence");
       assertCoverage(result, 20);
-      assert.deepEqual(result.units.map(u => [u.startMs, u.endMs]), [[240, 5520]]);
-      assert.equal(result.units[0].originalText, "This is what it looks like for a drop of liquid to hit a hard surface in our normal atmosphere");
+      assert.equal(result.units[0].startMs, 240);
+      assert.equal(result.units.at(-1).endMs, 5520);
+      assert.ok(result.units.length >= 2 && result.units[1].startMs > 240);
+      assert.equal(result.units.map(u => u.originalText).join(" "), "This is what it looks like for a drop of liquid to hit a hard surface in our normal atmosphere");
     }],
     ["a real sentence end inside one semantic group creates two groups and parser still rejects crossing", async () => {
       let payload, calls = 0;
@@ -158,14 +172,17 @@ async function verify() {
         const p = JSON.parse(JSON.parse(req.body).messages[1].content);
         if (p.tokens) { planning++; assert.ok(p.groups.includes("g9")); return response({ semanticCutsAfter: ["g9"] }); }
         translated++; payload = p;
-        return response({ screens: [{ from: "u0", to: p.sentences.flat().at(-1).id, text: "这是一滴液体在正常大气中撞击硬表面的样子" }] });
+        assert.equal(p.maxTo.u0, "u0");
+        return response({ screens: [{ from: "u0", text: "看看一滴液体" }, {from:"u1",text:"撞上硬表面"}, {from:"u2",text:"在正常大气中"}] });
       } });
       assert.equal(planning, 1); assert.equal(translated, 1);
       assert.equal(payload.sentences.length, 1, "synthetic model clause cut must not become a hard source sentence");
       assert.deepEqual(payload.sentences.flat().map(p => p.id), ["u0", "u1", "u2"]);
       assert.equal(payload.sentences.flat().map(p => p.text).join(" "), "This is what it looks like for a drop of liquid to hit a hard surface in our normal atmosphere.");
       assertCoverage(result, 20);
-      assert.deepEqual(result.units.map(u => [u.startMs, u.endMs]), [[240, 5520]]);
+      assert.equal(result.units[0].startMs, 240);
+      assert.equal(result.units.at(-1).endMs, 5520);
+      assert.ok(result.units.length >= 2 && result.units[1].startMs > 240);
     }],
     ["unpunctuated block stays one context group but can return multiple width-bounded screens", async () => {
       let calls = 0, payload;
@@ -187,10 +204,10 @@ async function verify() {
     }],
     ["new grouping contract invalidates otherwise identical old translated cache keys", () => {
       const identity = { videoId: "fixture", trackCode: "en", apiModel: "fixture", sourceText: "same source", targetLang: "zh-Hans" };
-      assert.notEqual(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v23" }));
-      assert.equal(Core.BLOCK_CONTRACT_VERSION, "block-v24");
+      assert.notEqual(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v24" }));
+      assert.equal(Core.BLOCK_CONTRACT_VERSION, "block-v25");
       assert.notEqual(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v22" }));
-      assert.equal(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v24" }));
+      assert.equal(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v25" }));
     }],
     ["unknown coverage IDs remain rejected", () => {
       assert.throws(() => Core.parseScreenCoverageResponse(JSON.stringify({ screens: [{ from: "u0", to: "missing", text: "完整译文" }] }),

@@ -1609,6 +1609,7 @@
     var out = [];
     var cur = null;
 
+    var sourceJoins = quantityCuts(list.map(function (piece) { return piece.content; }));
     function hasEnglishContinuationTail(words) {
       var text = collapseWhitespace((words || []).join(" ")).replace(/[,:;!?]+$/g, "").toLowerCase();
       return /(?:^|\s)(?:to|of|for|with|from|at|in|on|by|about|into|over|under|between|through|and|or|but|because|that|which|who|whose|when|while|if|than|as|the|a|an|my|your|his|her|its|our|their|other|one|much|many|more|less|pretty|is|are|was|were|be|been|being|do|does|did|have|has|had|will|would|can|could|should|may|might|must|\w+n['’]t|\w+['’](?:ll|re|ve|d|m|s))$/.test(text);
@@ -1668,14 +1669,18 @@
       var chunks = [];
       var curChunk = [];
       var curTokens = 0;
+      var locked = quantityCuts(words);
+      var atomSizes = counts.slice();
+      for (var a = words.length - 1; a > 0; a--) if (locked.has(a)) atomSizes[a - 1] += atomSizes[a];
       for (var j = 0; j < words.length; j++) {
         // 达到目标块长就收口，或者再加这个词会越过 cap 时必须收口；不切开单个空白词。
         // 用【或】而不是与：一词一 token 的连写文字里 counts[j] 恒为 1，与关系下
         // "已达 target"和"再加就超 cap"这两件事很难同时成立，收口被推迟到贴着 cap
         // 才发生，块长分布明显偏斜（实测中文长句 好11词/坏12词）。或关系让块长稳定
         // 落在 target 附近，屏宽更均匀。
-        var wouldExceedCap = curTokens + counts[j] > cap;
-        if (curChunk.length && (curTokens >= target || wouldExceedCap)) {
+        // 按原子跨度预留容量，避免等数字已经落屏才发现放不下单位。
+        var wouldExceedCap = curTokens + atomSizes[j] > cap;
+        if (curChunk.length && !locked.has(j) && (curTokens >= target || wouldExceedCap)) {
           chunks.push(curChunk);
           curChunk = [];
           curTokens = 0;
@@ -1799,7 +1804,8 @@
         var grammarGapLimit = baseGrammarNeeded ? grammarContinuationMaxGapMs : longPauseMs;
         var grammarMerge = !ended && grammarNeeded && gap < grammarGapLimit &&
           wouldWords <= effectiveContinuationCap && wouldDur <= grammarContinuationMaxDurationMs;
-        if (canMerge && (normalMerge || grammarMerge || orphanPrepMerge)) {
+        var quantityMerge = !ended && gap < longPauseMs && sourceJoins.has(idx);
+        if (canMerge && (normalMerge || grammarMerge || orphanPrepMerge || quantityMerge)) {
           for (var w = 0; w < added.length; w++) cur.words.push(added[w]);
           cur.end = Math.max(cur.end, c.end);
           // 源标识跟着推进到最后并入的那条 piece：下一轮判重发时，对照的必须是
@@ -1827,7 +1833,7 @@
       // 一屏不放两个完整句子这条规则由 canMerge 单点负责（见上），不在这里重复实现。
       if (endedNow && curWords >= SENTENCE_FLUSH_MIN_WORDS) {
         flush();
-      } else if (!cur.fragmentChain && !hasEnglishContinuationTail(cur.words) &&
+      } else if (!sourceJoins.has(idx + 1) && !cur.fragmentChain && !hasEnglishContinuationTail(cur.words) &&
         (curWords >= tokenCapFor(cur.words, maxWords) || cur.end - cur.start >= maxDur)) {
         flush();
       }
@@ -2371,6 +2377,128 @@
     });
     return width;
   }
+  // 数量校验只认明确的量纲。普通数字、型号和任意名词不触发硬拒绝。
+  // 别名按最长优先匹配，如磅/平方英寸优先于磅。只做等值格式归一，不做单位换算。
+  var QUANTITY_ALIASES = new Map();
+  [
+    "mtorr|millitorr|millitorrs|milli torr|milli-torr|毫托|毫托尔|毫托耳|毫乇",
+    "psi|pounds per square inch|pound per square inch|lb/in2|lbf/in2|磅/平方英寸|磅力/平方英寸|磅每平方英寸|磅力每平方英寸|磅/平方吋",
+    "torr|托|托尔|托耳|乇", "pa|pascal|pascals|帕|帕斯卡", "kpa|kilopascal|kilopascals|千帕|千帕斯卡",
+    "mpa|megapascal|megapascals|兆帕", "mmhg|mm hg|毫米汞柱", "mbar|millibar|millibars|毫巴", "atm|标准大气压|大气压",
+    "kg|kilogram|kilograms|kilogramme|kilogrammes|公斤|千克", "g|gram|grams|克", "mg|milligram|milligrams|毫克",
+    "lb|lbs|pound|pounds|磅", "oz|ounce|ounces|盎司", "l|liter|liters|litre|litres|升|公升", "ml|milliliter|milliliters|millilitre|millilitres|毫升",
+    "mm|millimeter|millimeters|millimetre|millimetres|毫米|公厘", "cm|centimeter|centimeters|centimetre|centimetres|厘米|公分",
+    "m|meter|meters|metre|metres|米|公尺", "km|kilometer|kilometers|kilometre|kilometres|公里|千米",
+    "inch|inches|英寸|英吋", "ft|foot|feet|英尺", "mi|mile|miles|英里",
+    "km/h|kmh|kph|kilometers per hour|kilometres per hour|公里/小时|千米/小时", "mph|miles per hour|英里/小时", "m/s|米/秒",
+    "ms|millisecond|milliseconds|毫秒", "s|sec|secs|second|seconds|秒|秒钟", "min|mins|minute|minutes|分钟|分",
+    "h|hr|hrs|hour|hours|小时", "%|percent|per cent", "°c|° c|degrees celsius|degree celsius|摄氏度",
+    "°f|° f|degrees fahrenheit|degree fahrenheit|华氏度", "hz|hertz|赫兹|赫", "khz|千赫兹|千赫", "mhz|兆赫兹|兆赫", "ghz|吉赫兹|吉赫",
+    "v|volt|volts|伏|伏特", "amp|amps|ampere|amperes|安培|安", "w|watt|watts|瓦|瓦特", "kw|kilowatt|kilowatts|千瓦|千瓦特",
+    "kwh|kilowatt hours|kilowatt-hours|千瓦时", "wh|watt hours|watt-hours|瓦时",
+  ].forEach(function (row) {
+    var names = row.split("|");
+    names.forEach(function (name) { QUANTITY_ALIASES.set(name, names[0]); });
+  });
+  var QUANTITY_UNIT_RE = new RegExp("^(?:" + Array.from(QUANTITY_ALIASES.keys())
+    .sort(function (a, b) { return b.length - a.length; }).join("|").replace(/ /g, "\\s+").replace(/\//g, "\\s*/\\s*") + ")(?!(?<=[a-z])[a-z0-9_])", "iu");
+
+  function measuredQuantities(text) {
+    var out = [];
+    var numbers = /(?<![a-z0-9_.+−-])(?<!\d[,:/])([+−-]?)(?:(?:\d{1,3}(?:[, ]\d{3})+|\d+)(?:\.\d+)?|\.\d+)/giu;
+    var m;
+    while ((m = numbers.exec(text))) {
+      var suffix = text.slice(numbers.lastIndex, numbers.lastIndex + 64);
+      var tail = suffix.replace(/^\s*-?\s*/u, "");
+      var unit = QUANTITY_UNIT_RE.exec(tail);
+      if (!unit) continue;
+      var value = m[0].slice(m[1].length).replace(/[, ]/g, "").replace(/^0+(?=\d)/, "").replace(/^\./, "0.");
+      if (value.includes(".")) value = value.replace(/0+$/, "").replace(/\.$/, "");
+      if (m[1] === "-" || m[1] === "−") value = "-" + value;
+      var name = unit[0].toLowerCase().replace(/\s*\/\s*/g, "/").replace(/\s+/g, " ");
+      var end = numbers.lastIndex + suffix.length - tail.length + unit[0].length;
+      out.push({ key: value + ":" + QUANTITY_ALIASES.get(name), start: m.index, end: end, text: text.slice(m.index, end) });
+    }
+    return out;
+  }
+
+  // 返回禁止切开的边界（右侧元素的下标）。按原文重建后定位，可覆盖多词单位。
+  function quantityCuts(texts) {
+    var forbidden = new Set();
+    if (texts.length < 2 || !texts.some(function (t) { return /[0-9０-９]/.test(t); })) return forbidden;
+    var parts = texts.map(function (t) { return String(t || "").normalize("NFKC"); });
+    var source = joinRestoredWords(parts);
+    var facts = measuredQuantities(source);
+    if (!facts.length) return forbidden;
+    var cursor = 0, f = 0;
+    for (var i = 0; i < parts.length - 1 && f < facts.length; i++) {
+      cursor = source.indexOf(parts[i], cursor) + parts[i].length;
+      while (f < facts.length && facts[f].end <= cursor) f++;
+      if (f < facts.length && facts[f].start < cursor) forbidden.add(i + 1);
+    }
+    return forbidden;
+  }
+
+  // 同一口述中分别报出的压力和换算值按各自的源时间换屏。返回右侧 token 下标。
+  function pressureScreenCuts(tokens) {
+    var cuts = new Set();
+    if (tokens.length < 2) return cuts;
+    var words = tokens.map(function (t) { return String(t.text || t.sourceText || t.originalText || t.content || "").normalize("NFKC"); });
+    var source = joinRestoredWords(words);
+    var readings = measuredQuantities(source).filter(function (q) { return /:(?:mtorr|psi|torr|pa|kpa|mpa|mmhg|mbar|atm)$/.test(q.key); });
+    if (readings.length < 2) return cuts;
+    var cursor = 0, r = 0;
+    for (var i = 0; i + 1 < tokens.length && r + 1 < readings.length; i++) {
+      cursor = source.indexOf(words[i], cursor) + words[i].length;
+      if (cursor < readings[r].end) continue;
+      var between = source.slice(readings[r].end, readings[r + 1].start);
+      var start = tokens[i].startMs != null ? tokens[i].startMs : tokens[i].start;
+      var next = tokens[i + 1].startMs != null ? tokens[i + 1].startMs : tokens[i + 1].start;
+      if (cursor <= readings[r + 1].start && next > start && !/[.!?。！？]/.test(between) &&
+          readings[r].key.split(":")[1] !== readings[r + 1].key.split(":")[1]) cuts.add(i + 1);
+      r++;
+    }
+    return cuts;
+  }
+
+  // 译文可用中文读数。只在比较副本中处理，绝不重写字幕或原时间轴。
+  function quantityTranslation(text) {
+    return String(text || "").normalize("NFKC").replace(/每平方英寸\s*([\d.,]+)\s*磅力?/g, "$1 psi")
+      .replace(/时速\s*([\d.,]+)\s*公里/g, "$1 km/h").replace(/百分之\s*([\d.]+)/g, "$1%")
+      .replace(/负(?=\d)/g, "-").replace(/(?:[零〇一二两三四五六七八九十百]|千(?![瓦帕克米赫]))+(?:点[零〇一二三四五六七八九]+)?/g, function (s) {
+        var digits = "零一二三四五六七八九";
+        var parts = s.replace(/两/g, "二").replace(/〇/g, "零").split("点");
+        var total = 0, current = "";
+        for (var ch of parts[0]) {
+          var scale = { 十: 10, 百: 100, 千: 1000 }[ch];
+          if (scale) { total += Number(current || 1) * scale; current = ""; }
+          else current += digits.indexOf(ch);
+        }
+        return String(total + Number(current)) + (parts[1] ? "." + Array.from(parts[1], function (c) { return digits.indexOf(c); }).join("") : "");
+      });
+  }
+
+  function validateQuantityScreens(rows, pauseMs) {
+    var sources = rows.map(function (row) { return String(row.originalText || "").normalize("NFKC"); });
+    quantityCuts(sources).forEach(function (cut) {
+      var prev = rows[cut - 1];
+      if (prev.pauseAfter || prev.sentenceEnd || rows[cut].startMs - prev.endMs >= pauseMs) return;
+      throw new Error("screen coverage quantity: 第 " + cut + " 屏后拆开了原文数字和单位，请合并");
+    });
+    var expected = sources.map(measuredQuantities);
+    var keys = new Set(expected.flat().map(function (q) { return q.key; }));
+    if (!keys.size) return;
+    rows.forEach(function (row, i) {
+      var found = measuredQuantities(quantityTranslation(row.translation)).filter(function (q) { return keys.has(q.key); });
+      expected[i].forEach(function (q) {
+        var at = found.findIndex(function (v) { return v.key === q.key; });
+        if (at < 0) throw new Error("screen coverage quantity: 第 " + (i + 1) + " 屏须完整保留 " + q.text + " 的数字和单位，不得挪到别屏");
+        found.splice(at, 1);
+      });
+      if (found.length) throw new Error("screen coverage quantity: 第 " + (i + 1) + " 屏多出 " + found[0].text + "，请放回对应原文所在的屏");
+    });
+  }
+
   // 给语义模型看的“词法提示层”。canonical token 仍是唯一时间/覆盖权威；这里仅用
   // 标准 Intl.Segmenter 在重建全文上形成不可切开的候选组，并把每组映射回 canonical
   // token ID。没有 languageCode、脚本名单或逐语言规则；不支持 Segmenter 的运行时则
@@ -2439,12 +2567,13 @@
       if (!covered) groups.push({ fromId: String(list[ti].tokenId), toId: String(list[ti].tokenId), text: texts[ti], tokenStart: ti, tokenEnd: ti + 1 });
     }
     groups.sort(function (a, b) { return a.tokenStart - b.tokenStart; });
-    // 数字+后续量词/单位/名词是跨语言都不可悬空的数量短语。这里只看 token 文本形态，
-    // 不维护 volt/mm/公里等语言名单；字面数字后紧邻的下一个 word-like group 原子合并。
+    // 保留通用的数字+后续名词分组。已识别的多词单位还要保护到最后一个词。
+    var locked = quantityCuts(texts);
     var quantityGroups = [];
     groups.forEach(function (group) {
       var previous = quantityGroups[quantityGroups.length - 1];
-      if (previous && previous.tokenEnd === group.tokenStart && /^[+-]?\d+(?:[.,]\d+)*$/u.test(previous.text)) {
+      if (previous && previous.tokenEnd === group.tokenStart &&
+          (locked.has(group.tokenStart) || /^[+-]?\d+(?:[.,]\d+)*$/u.test(previous.text))) {
         previous.tokenEnd = group.tokenEnd;
         previous.toId = group.toId;
         previous.text = joinRestoredWords(texts.slice(previous.tokenStart, previous.tokenEnd));
@@ -2999,7 +3128,7 @@
     "做法：每句先整句译成通顺中文，再把这句中文切成字幕屏。每屏覆盖连续的若干 piece（from 到 to，可以只有一个，也可以合并多个），屏的切口只能落在 piece 之间。\n" +
     "中文切口要在自然停顿处（逗号、分句之间），绝不能把一个词、专名或数字+单位劈到两屏；每屏不超过 maxChars 个汉字。先按意思分屏，再考虑字数。各自说清一件事的相邻片段要分屏，即使合起来放得下，也不要用句号、分号挤在一起。同一件事尽量说完，并列短项和共同结论尽量同屏。\n" +
     "shortCharHints 按组首 id 给出整组可读的建议字数。短句先结合前后文判断语气，再用自然口语精简。保留犹豫、转折和随口带过的语气，区分不确定、不知道和不理解。不要为省字改变原意，必要时可超出建议。\n" +
-    "每屏文字对应它覆盖的那段原文，可以在一句之内为中文语序微调，但不得把别的句子的内容提前或挪后。原文句末标点（. ! ? 等）之后必须换屏，绝不跨句合并。\n" +
+    "每屏只翻译 from 到 to 内的原文，语序只在本屏内调整。不可把后屏的条件、环境、动作或数值提前，也不能把本屏的信息推迟。原文跨屏未完时，译文可以自然地留作半句。原文句末标点（. ! ? 等）之后必须换屏，绝不跨句合并。\n" +
     "每屏单独读也必须忠实于原意：否定、条件、目的、比较不得被切到两屏，以致前后屏连读时意思变反或变弱；拆不开就压缩措辞放进一屏。屏尾不留逗号、顿号、冒号。\n" +
     "协议硬约束：只返回 {\"screens\":[{\"from\":\"u0\",\"to\":\"u1\",\"text\":\"…\"}]}；所有屏按顺序首尾相接、恰好覆盖全部 piece 一次，from/to 原样复制 piece id，不要输出其他字段。";
 
@@ -3079,6 +3208,9 @@
           break;
         }
       }
+      if (to > pieces[from].lastAllowed) {
+        throw new Error("screen coverage exceeds maxTo for " + pieces[from].alias + "，最远到 " + pieces[pieces[from].lastAllowed].alias);
+      }
       var tokenCount = pieces[to].tokenEnd - pieces[from].tokenStart;
       if (tokenCount > SEMANTIC_MAX_TOKENS) {
         // 超 token 上限的巨型屏：lenient 下置空回退原文（模型输出太贪，该段不该合并）。
@@ -3099,6 +3231,13 @@
       var verdict = text.trim()
         ? validateChineseDisplayUnit(text, { sourceText: pieces[to].sourceText, continues: continues, maxVisualWidth: Number.MAX_SAFE_INTEGER })
         : { ok: false, reason: "empty" };
+      // 独立读数可能只有数字和国际单位符号。仅对原译文均为单个完整读数的情况放行。
+      if (verdict.reason === "no-chinese") {
+        var src = joinRestoredWords(pieces.slice(from, to + 1).map(function (p) { return p.sourceText; })).normalize("NFKC").replace(/[.!?]+$/, "");
+        var dst = text.normalize("NFKC");
+        var a = measuredQuantities(src)[0], b = measuredQuantities(dst)[0];
+        if (a && b && a.text === src && b.text === dst && a.key === b.key) verdict = { ok: true };
+      }
       if (!verdict.ok) {
         if (!opts.lenient) throw new Error("screen coverage invalid Chinese unit: " + verdict.reason);
         text = "";
@@ -3142,6 +3281,11 @@
       if (cursor > pieces.length) throw new Error("screen coverage tail missing");
       out.push({ from: cursor, to: pieces.length - 1, text: "", recovered: true });
     }
+    // 连 lenient 补出的空洞也要检查，让缺失的数量进入已有的两轮覆盖校验。
+    validateQuantityScreens(out.map(function (s) {
+      return { originalText: joinRestoredWords(pieces.slice(s.from, s.to + 1).map(function (p) { return p.sourceText; })),
+        translation: s.text, pauseAfter: pieces[s.to].pauseAfter };
+    }));
     return out;
   }
 
@@ -3194,8 +3338,25 @@
       first = last + 1;
     });
     var payload = { maxChars: maxChars, sentences: sentences };
+    // Preserve sentence context while constraining the source line shared by both languages.
+    var maxTo = {};
+    var pressureCuts = pressureScreenCuts(pieces);
+    pieces.forEach(function (piece, start) {
+      var text = piece.sourceText;
+      for (var j = start + 1; j < pieces.length; j++) {
+        if (pieces[j - 1].endsSentence || pieces[j - 1].pauseAfter) break;
+        text = joinRestoredWords([text, pieces[j].sourceText]);
+        if (pressureCuts.has(j) || semanticDisplayWidth(text) > SOURCE_DISPLAY_MAX_WIDTH) {
+          piece.lastAllowed = j - 1;
+          maxTo[piece.alias] = pieces[j - 1].alias;
+          break;
+        }
+      }
+    });
+    if (Object.keys(maxTo).length) payload.maxTo = maxTo;
     if (Object.keys(shortCharHints).length) payload.shortCharHints = shortCharHints;
     var baseSys = buildSystemPrompt(opts.targetLang, opts.systemPrompt) + SCREEN_PROTOCOL_PROMPT;
+    if (payload.maxTo) baseSys += "\n为让双语同步换屏，maxTo 给出从指定 from 开始时允许的最远 to，严禁越过。例如 maxTo 中 u0 对应 u1 时，从 u0 起只能到 u0 或 u1。整句理解后分屏，后段内容留到后段。";
     if (opts.previousSpeech) {
       payload.previousSpeech = opts.previousSpeech;
       baseSys += "\npreviousSpeech 是前一段已显示的原文，仅用来判断话题、指代和语气，不能翻译或续写它。只翻译 sentences。指代不明时保留代词，别把举例当成主题。";
@@ -3263,6 +3424,9 @@
         if (opts.signal && opts.signal.aborted) throw new Error("aborted");
         var sub = pieces.slice(a, b + 1).map(function (p, k) {
           var copy = {}; Object.keys(p).forEach(function (key) { copy[key] = p[key]; });
+          copy.content = p.sourceText;
+          copy.start = p.startMs;
+          copy.end = p.endMs;
           copy.semanticGroupId = "h" + k;
           return copy;
         });
@@ -3380,7 +3544,7 @@
   // v16: 提示词要求每屏中文本地闭合；语义路径接可读性合并，合并处补逗号。
   // v23: true-source sentence grouping changed; invalidate old fragmented translations.
   // v24: 原始切口、停顿分组、短句阅读预算与词组补切。
-  var BLOCK_CONTRACT_VERSION = "block-v24";
+  var BLOCK_CONTRACT_VERSION = "block-v25";
 
   var BLOCK_SEGMENT_MAX_GAP_MS = 750;
   var BLOCK_MIN_DISPLAY_MS = 300;
@@ -3485,7 +3649,7 @@
     });
     if (cursor !== tokens.length) throw new Error("semantic translation coverage tail missing");
     // 只在译文句数和源词句界一一对应时换屏，保留原词起点和覆盖范围。
-    return output.flatMap(function (unit) {
+    var screens = output.flatMap(function (unit) {
       if (!unit.translation.includes("。")) return [unit];
       var sentences = unit.translation.split(/。+/u).map(function (s) { return s.trim(); }).filter(Boolean);
       var cuts = [];
@@ -3507,6 +3671,14 @@
         return part;
       });
     });
+    // 签名只能证明缓存未被改动。按最终原文跨度复核，防止旧译文或按句拆分把量挪到邻屏。
+    validateQuantityScreens(screens, blockPauseThreshold(opts));
+    pressureScreenCuts(tokens).forEach(function (cut) {
+      if (screens.some(function (s) { return s.tokenStart < cut && cut < s.tokenEnd; })) {
+        throw new Error("screen coverage quantity: 分别报出的压力读数必须换屏");
+      }
+    });
+    return screens;
   }
 
   /**
@@ -3605,11 +3777,12 @@
       // Canonical/cache units do not carry pauseGroupId. Consult the real source gaps too,
       // otherwise merging a short screen with its neighbour consumes the whole silence.
       if ((opts.pauses || []).some(function (pause) { return a.endMs < pause[1] && b.startMs > pause[0]; })) return null;
-      if (a.sentenceEnd || endsWithSentenceFinal(a.translation)) return null;
+      if (a.sentenceEnd || endsWithSentenceFinal(a.translation) || pressureScreenCuts([a, b]).size) return null;
       // 原文前屏已是句末时，只允许并入同样完整的下一句（「I don't know. | Doesn't matter.」
       // → 「我不知道，无所谓」），不许把上一句的尾巴和下一句的半句拼进一屏（ds-40-v18 第 18 屏）。
       if (SENTENCE_FINAL_RE.test(collapseWhitespace(a.originalText || "")) &&
         !SENTENCE_FINAL_RE.test(collapseWhitespace(b.originalText || ""))) return null;
+      if (semanticDisplayWidth(joinRestoredWords([a.originalText || "", b.originalText || ""])) > SOURCE_DISPLAY_MAX_WIDTH) return null;
       var mergedText = joinDisplayScreens(a.translation, b.translation);
       if (semanticDisplayWidth(mergedText) > maxWidth) return null;
       return {
@@ -3854,19 +4027,23 @@
     }
     if (tokenCursor !== timeline.tokens.length) throw new Error("semantic token packing coverage mismatch");
     // 原字幕切口只增加可选位置，不能打断词组或数量短语，也不产生句号。
-    var cueCuts = new Set();
+    var cueCuts = pressureScreenCuts(timeline.tokens);
     if (timeline.tokens.some(function (t) { return t.sourceCueEnd; })) {
       semanticPlanningGroups(timeline.tokens).groups.forEach(function (g) {
         if (timeline.tokens[g.tokenEnd - 1].sourceCueEnd) cueCuts.add(g.tokenEnd);
       });
     }
     var pauseMs = blockPauseThreshold(opts);
+    // 首块直接按 cue 建 piece，普通块还可能有规划器的分块切口。两者都用整块词流复核。
+    var locked = quantityCuts(timeline.tokens.map(function (t) { return t.text; }));
+    var start = 0;
     semanticCues = semanticCues.flatMap(function (piece) {
-      var start = piece.tokenStart, result = [];
-      for (var i = start; i < piece.tokenEnd; i++) {
+      var result = [];
+      for (var i = piece.tokenStart; i < piece.tokenEnd; i++) {
         var end = timeline.tokens[i].sentenceEnd;
-        if (!end && !cueCuts.has(i + 1) && i + 1 !== piece.tokenEnd &&
-            timeline.tokens[i + 1].startMs - timeline.tokens[i].endMs < pauseMs) continue;
+        var next = timeline.tokens[i + 1];
+        if (!end && next && next.startMs - timeline.tokens[i].endMs < pauseMs &&
+            (locked.has(i + 1) || (!cueCuts.has(i + 1) && i + 1 !== piece.tokenEnd))) continue;
         var span = timeline.tokens.slice(start, i + 1);
         var content = start === piece.tokenStart && i + 1 === piece.tokenEnd ? piece.content : joinRestoredWords(span.map(function (t) { return t.text; }));
         if (end && !SENTENCE_FINAL_RE.test(content)) content += ".";
@@ -4217,6 +4394,7 @@
     var clips = [];
     var i = 0;
     var n = (cues || []).length;
+    var locked = quantityCuts((cues || []).map(function (c) { return c.content; }));
     while (i < n) {
       var size = clips.length === 0 ? firstSize : defaultSize;
       var startMs = cues[i].start;
@@ -4269,6 +4447,17 @@
         if (back >= 0 && back + 1 >= Math.ceil(group.length / 2)) {
           i -= group.length - 1 - back;
           group.length = back + 1;
+        }
+      }
+      // 独立请求看不到相邻块的量纲。优先回退，第一条就遇到数量短语时才向后收全。
+      if (opts.preferSentenceEnd !== false && locked.has(i)) {
+        var safe = i;
+        while (locked.has(safe) && cues[safe].start - cues[safe - 1].end < blockPauseThreshold(opts)) safe--;
+        if (safe > startIndex) {
+          i = safe;
+          group.length = i - startIndex;
+        } else {
+          while (locked.has(i) && cues[i].start - cues[i - 1].end < blockPauseThreshold(opts)) group.push(cues[i++]);
         }
       }
       }
@@ -5249,6 +5438,7 @@
     validateTokenSpanCoverage: validateTokenSpanCoverage,
     createTimelineSnapshot: createTimelineSnapshot,
     semanticPlanningGroups: semanticPlanningGroups,
+    pressureScreenCuts: pressureScreenCuts,
     enforceVisualDisplayMarks: enforceVisualDisplayMarks,
     restoredWords: restoredWords,
     TRANSLATE_TIMEOUT_MS: TRANSLATE_TIMEOUT_MS,
