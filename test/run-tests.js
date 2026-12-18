@@ -2394,7 +2394,7 @@ test("跨块汇合后必须去重叠 —— 块内去重叠看不见块边界", 
     "渲染时间线用 start/end 字段名，须显式传入");
 });
 
-test("等首块译文不得用固定超时上限放行", () => {
+test("等首块译文 30s 硬上限内不得无条件放行（v0.11.18）", () => {
   // 真实缺陷：曾是固定 8000ms 死超时，到点无条件恢复播放。但首块实测耗时
   // 12.7s / 18.0s / 23.6s（gpt-5.4-mini）—— 三次全超，自动暂停几乎每次都在译文
   // 到达前就放行，功能等于没生效。任何固定上限都猜不中（网关/块大小/模型都在变）。
@@ -2402,9 +2402,9 @@ test("等首块译文不得用固定超时上限放行", () => {
   const sched = iso.slice(iso.indexOf("function scheduleWaitDeadline"));
   const body = sched.slice(0, sched.indexOf("\n  }"));
   // 到点必须检查首块是否仍在翻译中，在跑就继续等
-  assert.match(body, /clipInflight\[0\]|clipState\[0\]|clipUnits\[0\]/,
+  assert.match(body, /clipState\[gate\]|clipUnits\[gate\]/,
     "到点必须检查首块实际状态，不能无条件放行");
-  assert.match(body, /gateReady[\s\S]{0,600}?maybeResumeAfterFirstTranslation\(0\)/,
+  assert.match(body, /waitGateReady\(gate\)[\s\S]{0,600}?maybeResumeAfterFirstTranslation\(gate\)/,
     "门槛凑齐时才放行，且必须走 maybeResume 的统一放行路径");
   assert.match(body, /scheduleWaitDeadline\(\)/,
     "门槛未凑齐且非死路时必须继续等待（重新排期）");
@@ -2807,7 +2807,9 @@ test("isolated 生命周期：disable 与同视频换轨必须先失效旧 gener
   const src = fs.readFileSync(path.join(ROOT, "isolated.js"), "utf8");
   assert.match(src, /if \(!config\.enabled\) \{[\s\S]{0,260}?invalidateRuntimeRequests\(\)[\s\S]{0,260}?teardownRuntime\(true\)/, "disable 必须先 abort/失效再拆 UI");
   assert.match(src, /function switchTrack\(track\)[\s\S]{0,500}?invalidateRuntimeRequests\(\)[\s\S]{0,500}?state\.activeTrack = track[\s\S]{0,500}?loadTrack\(track\)/, "所有轨道切换必须走单一失效入口");
-  assert.match(src, /async function loadTrack\(track, attempt\)[\s\S]{0,900}?trackUrl[\s\S]{0,900}?state\.activeTrack\.url === trackUrl/, "轨道 body/install 前必须复验精确轨道身份");
+  assert.match(src, /async function loadTrack\(track, attempt, recovery = \{\}\)[\s\S]{0,900}?trackUrl[\s\S]{0,900}?state\.activeTrack\.url === trackUrl/, "轨道 body/install 前必须复验精确轨道身份");
+  assert.match(src, /await recoverTranscript[\s\S]{0,180}?if \(!trackRequestCurrent\(requestContext\) \|\| currentPageVideoId\(\) !== expectedVideo\) return;/,
+    "异步文字稿返回后重新核对轨道请求和当前视频");
   // 空轨/HTTP 失败/网络错误都必须走重试,不得像旧代码那样一次就永久放弃整条轨
   assert.match(src, /if \(!cues\.length\) \{[\s\S]{0,200}?retryLater\("轨道为空"\)/, "空轨必须重试,不能直接 return(用户日志『解析后无有效字幕』的根因)");
   assert.match(src, /function retryLater\(reason\)[\s\S]{0,300}?reportTrackFailure\(reason\)/, "重试用尽后必须向用户报告失败原因");

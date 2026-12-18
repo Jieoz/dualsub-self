@@ -37,16 +37,18 @@ function fixture(paused, pauseMode) {
 let failed = 0, total = 0;
 function test(name, fn) { total++; try { fn(); console.log('PASS ' + name); } catch (error) { failed++; console.error('FAIL ' + name + ': ' + error.message); } }
 for (const initialPaused of [false, true]) for (const autoplay of initialPaused ? [false, true] : [false]) {
-  test(`120s cap initialPaused=${initialPaused} autoplay=${autoplay}`, () => {
+  test(`30s hard cap initialPaused=${initialPaused} autoplay=${autoplay}`, () => {
     const f = fixture(initialPaused); f.context.maybePauseForFirstTranslation(0);
     if (autoplay) { f.video.play(); f.advance(250); }
-    f.advance(35000);
-    assert.equal(f.video.paused, true, '35s must not release');
+    f.advance(29000);
+    assert.equal(f.video.paused, true, '29s must not release');
     const enteredAt = f.state.waitPausedAt, timer = f.state.waitTimer;
     f.context.maybePauseForFirstTranslation(0);
     assert.equal(f.state.waitPausedAt, enteredAt, 'retry renewed waiting lifetime');
     assert.equal(f.state.waitTimer, timer, 'retry replaced deadline');
-    f.advance(89000);
+    f.advance(autoplay ? 749 : 999);
+    assert.equal(f.state.firstClipReady, false, 'released before 30s');
+    f.advance(1);
     assert.equal(f.state.firstClipReady, true, 'deadline never armed/released');
     assert.equal(f.video.paused, initialPaused && !autoplay, 'wrong pause ownership at cap');
     assert.equal(f.state.renderer.dataset.capRetrying, '1');
@@ -67,6 +69,51 @@ for (const mode of ['throw', 'noop']) test(`unsuccessful pause is not owned: ${m
   const f = fixture(false, mode); f.context.maybePauseForFirstTranslation(0); f.advance(250);
   assert.equal(f.state.waitPausedByUs, false);
   assert.ok(f.state.waitTimer != null, 'pause failure must not prevent deadline');
+});
+
+test('user play intent releases wait immediately', () => {
+  const f = fixture(false); f.context.maybePauseForFirstTranslation(0);
+  assert.equal(f.video.paused, true);
+  f.context.markUserPlayIntent(); f.video.play(); f.advance(250);
+  assert.equal(f.state.firstClipReady, true, 'user play must release');
+  assert.equal(f.video.paused, false, 'guard recaptured user play');
+  assert.equal(f.timers.size, 0);
+});
+test('autoplay without user intent still suppressed', () => {
+  const f = fixture(false); f.context.maybePauseForFirstTranslation(0);
+  f.video.play(); f.advance(250);
+  assert.equal(f.video.paused, true);
+  assert.equal(f.state.firstClipReady, false);
+});
+test('wait gate anchored to landing clip, not clip0', () => {
+  const f = fixture(false);
+  f.state.clips = [{}, {}, {}, {}];
+  f.context.maybePauseForFirstTranslation(2);
+  assert.equal(f.state.waitGateClipIdx, 2);
+  f.state.clipUnits = [[], [], [{translation:'落点'}], [{translation:'下一'}]];
+  f.context.maybeResumeAfterFirstTranslation(3);
+  assert.equal(f.state.firstClipReady, true, 'landing gate must release without clip0');
+});
+test('failed gate clip degrades instead of blocking', () => {
+  const f = fixture(false); f.context.maybePauseForFirstTranslation(0);
+  f.state.clipState = ['failed']; f.advance(2100);
+  assert.equal(f.state.firstClipReady, true, 'failed gate must release to original-only');
+});
+test('cached seek target releases an existing pause and timers immediately', () => {
+  const f = fixture(false);
+  f.state.clips = [{}, {}, {}];
+  f.context.maybePauseForFirstTranslation(0);
+  f.state.clipUnits[2] = [{translation:'已缓存'}];
+  f.context.maybePauseForFirstTranslation(2);
+  assert.equal(f.video.paused, false, 'cached gate stranded an owned pause');
+  assert.equal(f.timers.size, 0);
+});
+test('old translation cannot release playback while seeking', () => {
+  const f = fixture(false); f.context.maybePauseForFirstTranslation(0);
+  f.state.seeking = true;
+  f.state.clipUnits[0] = [{translation:'先前位置'}];
+  f.context.maybeResumeAfterFirstTranslation(0); f.advance(2100);
+  assert.equal(f.video.paused, true, 'previous gate resumed during seek');
 });
 console.log(`wait lifecycle unit: ${total - failed}/${total} passed`);
 module.exports = {total, failed};
