@@ -113,6 +113,7 @@
     lastHitCueIdx: -1, // 上次命中的全局 cue 下标（findCueIndexAt 的 O(1) 提示）
     lastPrefetchMs: -1e9, // 上次 prefetch 的播放位置（节流）
     currentClipIdx: 0, // 当前播放位置所在 clip（重试调度按距离排优先级）
+    prefetchBatch: null, // 标记最近一次强制预取，防止旧窗口的延迟回调重新入队
     seeking: false, // 进度条拖动中（防抖期间不渲染/不预取目标外位置）
     waitPausedByUs: false,
     waitPausedVideo: null, // 暂停所有权只属于真正被 pause 成功的元素，不随 DOM 查询漂移
@@ -779,7 +780,7 @@
             throw err;
           });
           return { translated: result };
-        }, priority == null ? 20 : priority);
+        }, priority == null ? 20 : priority, clip.index);
         if (payload.cached) return payload.cached;
         // 只采真实网络请求的延迟（缓存命中不算）；失败不采（重试的退避不是模型延迟）。
         recordClipLatency(Date.now() - latencyStartMs);
@@ -1123,17 +1124,64 @@
     resumeOwnedWaitVideo();
   }
 
-  function prefetchAround(ms, force) {
-    if (!config.enabled || !state.clips.length) return;
-    // 语义恢复尚未结束时，fallback 只保证原文立即可见；机械碎片绝不进入翻译。
-    if (state.segmentationMode === "fallback") return;
-    // 节流：预取循环低频(1.5s)调用，位置没明显移动就不重复跑昂贵逻辑
-    if (!force && Math.abs(ms - state.lastPrefetchMs) < 1000) return;
+  // 暂停、位置节流与派发必须检查同一动态窗口。延迟升高时，停在原地也会有新任务。
+  function prefetchWindowIncomplete(plan) {
+    return plan.some(function (idx) {
+      var st = state.clipState[idx];
+      return st !== "done" && st !== "failed";
+    });
+  }
+
+  function prefetchAround(ms, force, seekRevive) {
+    if (!config.enabled || !state.clips.length || state.segmentationMode === "fallback") return;
+    var plan = playbackPlan(ms);
+    if (!plan.length) return;
+    var idx = plan[0];
+    var sameClip = state.currentClipIdx === idx;
+    state.currentClipIdx = idx;
+    if (!force && !prefetchWindowIncomplete(plan)) {
+      if (state.videoEl && state.videoEl.paused) stopPrefetchLoop();
+      if (sameClip && Math.abs(ms - state.lastPrefetchMs) < 1000) return;
+    }
     state.lastPrefetchMs = ms;
 
+    // force（刚加载/seek）时：先只踢当前段，下一 macrotask 再铺后续预取，
+    // 让首包请求更早离开浏览器、更少与同批预取抢模型算力。
+    // v0.11.17：下一块恒定 priority 60。旧版绑定当前块剩余<15s，暂停时
+    // 剩余时间不推进，failed 下一块永远没有复活资格。
+    // force（seek/加载）时取消不在新窗口内的排队请求，避免远端块占并发槽；
+    // 用户 seek 触发的这一轮允许 failed 块立即复活（计入总次数上限）。
+    if (force) {
+      state.prefetchBatch = plan;
+      var windowSet = {};
+      plan.forEach(function (p) { windowSet[p] = true; });
+      var job = state.srtJob;
+      if (job && job.status === "running" && job.waitingClip != null) windowSet[job.waitingClip] = true;
+      ensureGate().cancelQueued(function (tag) { return !!windowSet[tag]; }, function (tag) {
+        // 向后跳时原来的当前块可能仍在窗口内。保留请求，按新位置重排优先级。
+        return tag === idx ? 100 : tag === idx + 1 ? 60 : plan.indexOf(tag) >= 0 ? 10 : 1;
+      });
+    }
+    if (force && plan.length > 1) {
+      translateClip(plan[0], 100, seekRevive);
+      var rest = plan.slice(1);
+      var scheduledEpoch = state.timelineEpoch;
+      var scheduledGeneration = state.requestGeneration;
+      setTimeout(function () {
+        if (scheduledEpoch !== state.timelineEpoch || scheduledGeneration !== state.requestGeneration ||
+            state.seeking || state.prefetchBatch !== plan || state.currentClipIdx !== idx) return;
+        for (var j = 0; j < rest.length; j++) translateClip(rest[j], j === 0 ? 60 : 10);
+      }, 0);
+    } else {
+      for (var i = 0; i < plan.length; i++) {
+        translateClip(plan[i], plan[i] === idx ? 100 : (plan[i] === idx + 1 ? 60 : 10), seekRevive);
+      }
+    }
+  }
+
+  function playbackPlan(ms) {
     var idx = clipIdxAt(ms);
-    if (idx === -1) idx = 0;
-    state.currentClipIdx = idx;
+    if (idx < 0) return [];
 
     // 当前段剩余播放时间（段末 endMs - 当前播放位置）。接近段尾时 planPrefetch 自动多预取一段，
     // 追平被网关限速拖慢的窗口。endMs 取不到时用 clip 末条 cue 的 end 兜算。
@@ -1160,40 +1208,15 @@
       if (Number.isFinite(dend) && Number.isFinite(dstart) && dend > dstart) { durSum += dend - dstart; validDurs++; }
     }
     if (validDurs) avgClipDurMs = Math.round(durSum / validDurs);
-    var plan = Core.planTranslationWindow({
+    return Core.planTranslationWindow({
       currentIdx: idx,
       clipCount: state.clips.length,
       remainMsInCurrent: remainMsInCurrent,
       avgClipDurationMs: avgClipDurMs,
       requestLatencyMs: currentClipLatencyMs(),
-      // 翻译不得跑到语义恢复前面。
-      //
-      // 根因（用户轨 BhtgINeaJWg 实测）：预取窗口领先约 56s，而语义区间换入发生在
-      // 播放接近已恢复边界时。于是「先按 fallback 断句翻好 → 换入改断句 → 边界交叉 →
-      // 译文作废 → 重翻」。真机一次换入 28 条新单元里交叉切开 17 条，丢掉 56~68%
-      // 已翻词。同一段内容翻两遍，这才是「翻译永远跟不上字幕」。
-      //
-      // 语义恢复比播放快 3.5x，因此把预取截到已恢复边界内不会让翻译闲着 ——
-      // 只是不再把算力花在马上要作废的断句上。
       semanticReadyUntilMs: null,
       clipStartMs: clipStartList,
     }).plan;
-    // force（刚加载/seek）时：先只踢当前段，下一 macrotask 再铺后续预取，
-    // 让首包请求更早离开浏览器、更少与同批预取抢模型算力。
-    if (force && plan.length > 1) {
-      translateClip(plan[0], 100);
-      var rest = plan.slice(1);
-      var scheduledEpoch = state.timelineEpoch;
-      var scheduledGeneration = state.requestGeneration;
-      setTimeout(function () {
-        if (scheduledEpoch !== state.timelineEpoch || scheduledGeneration !== state.requestGeneration) return;
-        for (var j = 0; j < rest.length; j++) translateClip(rest[j], j === 0 && remainMsInCurrent < 15000 ? 60 : 10);
-      }, 0);
-    } else {
-      for (var i = 0; i < plan.length; i++) {
-        translateClip(plan[i], plan[i] === idx ? 100 : (plan[i] === idx + 1 && remainMsInCurrent < 15000 ? 60 : 10));
-      }
-    }
   }
 
   function getBackoff(idx) {
@@ -1203,7 +1226,7 @@
     return state.clipBackoff[idx];
   }
 
-  async function translateClip(idx, priority) {
+  async function translateClip(idx, priority, seekRevive) {
     var timelineEpoch = state.timelineEpoch;
     var segmentationModeAtStart = state.segmentationMode;
     var requestGeneration = state.requestGeneration;
@@ -1231,7 +1254,10 @@
       if (state.accessError || !(priority >= 60)) return;
       // API 未配全时复活无意义，避免无效重试 spam 警告；配齐 config 后 set-config 会清态并自动重试
       if (!config.apiBaseUrl || !config.apiModel || !config.apiKey) return;
-      if (!getBackoff(idx).tryRevive()) return;
+      if (!getBackoff(idx).tryRevive(null, seekRevive ? { immediate: true } : null)) {
+        if (getBackoff(idx).canRevive) ensureRetryScheduler();
+        return;
+      }
       state.clipRevived[idx] = (state.clipRevived[idx] || 0) + 1;
       state.clipState[idx] = undefined;
     }
@@ -1251,7 +1277,12 @@
       // stale：整轨/身份已换代，这个 clip 的状态属于旧世代，交给 resetTrackState 处理，
       // 这里不写状态（写了会污染新世代）。
       if (stale) return;
-      // abort：当代请求被中止（seek/配置变更打断在途请求）。此前直接 return，clipState
+      // 跳转淘汰的排队任务恢复为未请求。只由后续窗口派发，保留原有退避预算。
+      if (e && e.code === "PREFETCH_EVICTED") {
+        delete state.clipState[idx];
+        return;
+      }
+      // abort：当代请求被中止。此前直接 return，clipState
       // 停在 "pending"、clipInflight 停在 true —— 重试调度器只捡 "error"，预取窗口只向前
       // 不回头，于是这个 clip 永久没人再碰。真实后果：西语轨 E4HGfagANiQ 块3 全空而块4
       // 已译（144.1s→208.1s 无译文），中间留洞。中止不是失败，不计入 maxFails，但必须
@@ -1290,6 +1321,8 @@
         getBackoff(idx).fail();
         ensureRetryScheduler();
       }
+      // 暂停时渲染循环已停止，不能等下一帧才把「翻译中」切到「重试中」。
+      if (state.clipState[idx] === "error" && state.videoEl && state.videoEl.paused) requestRender();
     }
   }
 
@@ -1367,7 +1400,13 @@
     var clip = item.clip;
     // 完整 SRT 与前台播放/seek 必须共享同一 keyed in-flight Promise。
     // 取消 full-SRT 只停止这个等待者；不能 abort 可能同时被前台使用的请求。
-    var result = await loadOrTranslateClip(clip, mode, 1);
+    // 导出按块串行。标记正在等待的那一个块，即使它最初由播放预取入队也要保留。
+    job.waitingClip = item.idx;
+    try {
+      var result = await loadOrTranslateClip(clip, mode, 1);
+    } finally {
+      job.waitingClip = null;
+    }
     if (job.cancelRequested || job.generation !== state.requestGeneration || !config.enabled) throw runtimeAbortError();
     applyBlockUnits(item.idx, clip, result.key, result.units, { skipCacheWrite: true, deferRender: true });
     job.completedUnits += clip.cues.length;
@@ -1446,6 +1485,8 @@
    * 直到成功(done)或达 maxFails(failed 终态)。只在有 error clip 时活跃，全 done 时停。
    */
   function retryTick() {
+    if (state.accessError || !config.enabled) { stopRetryScheduler(); return; }
+    if (state.seeking) return;
     // 先收集候选再按「距当前播放位置」排序：当前/下一块的重试必须排在远端
     // 预取失败块前面入 gate 队列，否则并发额度被远处块占满，播放追上时
     // 当前块还在排队（观众看到的正是持续「翻译中…」）。
@@ -1459,28 +1500,26 @@
       var priority = Core.retryPriority(idx, state.currentClipIdx || 0);
       // failed 只在播放接近（当前/下一块）时才有复活资格，远端保持终态；
       // 复活次数耗尽的也不再进候选，否则调度器为它永久空转。
-      if (st === "failed" && (priority < 60 || getBackoff(idx).revives >= 3)) continue;
+      var backoff = getBackoff(idx);
+      if (st === "error" && backoff.stopped) {
+        st = state.clipState[idx] = "failed";
+        rebuildRenderTimeline();
+        requestRender();
+      }
+      // 本轮刚转为 failed 的最后一块仍可能需要等待冷却。
+      if (st === "failed" && (priority < 60 || !backoff.canRevive)) continue;
       candidates.push({ idx: idx, priority: priority });
     }
     candidates.sort(function (a, b) { return b.priority - a.priority || a.idx - b.idx; });
-    var anyError = false;
     for (var i = 0; i < candidates.length; i++) {
       var c = candidates[i];
-      var backoff = getBackoff(c.idx);
-      if (state.clipState[c.idx] === "error" && backoff.stopped) {
-        state.clipState[c.idx] = "failed"; // 达 maxFails：终态，UI 标「翻译失败」
-        rebuildRenderTimeline();
-        requestRender();
-        continue;
-      }
-      anyError = true;
-      if (!state.clipInflight[c.idx] && (state.clipState[c.idx] === "failed" || backoff.shouldTry())) {
+      if (!state.clipInflight[c.idx] && (state.clipState[c.idx] === "failed" || getBackoff(c.idx).shouldTry())) {
         // failed 的复活限次/冷却在 translateClip 入口由 tryRevive 把关；
         // 未到复活冷却时它直接 return，下一 tick 再评估，不产生请求。
         translateClip(c.idx, c.priority); // 异步，不 await；重入由 clipInflight 互斥
       }
     }
-    if (!anyError) stopRetryScheduler(); // 没有可重试的 error clip → 停循环省 CPU
+    if (!candidates.length) stopRetryScheduler(); // 没有可重试的 error clip → 停循环省 CPU
   }
 
   function ensureRetryScheduler() {
@@ -1922,7 +1961,7 @@
     }
   }
 
-  /** 视频在播放且页面可见时才需要循环；否则停掉省占用 */
+  /** 视频在播放且页面可见时才需要渲染循环；否则停掉省占用 */
   function loopsShouldRun() {
     if (!config.enabled || !state.cues.length) return false;
     if (document.hidden) return false;
@@ -1938,7 +1977,16 @@
       startPrefetchLoop();
     } else {
       stopRenderLoop();
-      stopPrefetchLoop();
+      // v0.11.17：暂停保留预取。用户暂停等预翻译是明确意图，旧版暂停即停
+      // 预取循环，等待只等 seek 瞬间已发出的请求。窗口全部 done/failed 后
+      // 预取轮次自然无事可做；页面隐藏/禁用/结束仍停。
+      var v = state.videoEl;
+      if (config.enabled && state.cues.length && !document.hidden && v && !v.ended &&
+          state.segmentationMode !== "fallback" && prefetchWindowIncomplete(playbackPlan(currentTimeMs()))) {
+        startPrefetchLoop();
+      } else {
+        stopPrefetchLoop();
+      }
     }
   }
 
@@ -1960,7 +2008,7 @@
     teardownRuntime(false);
     state.videoEl = v;
 
-    // 播放状态变化 → 起停循环（暂停/结束时零开销）
+    // 暂停时只保留未完成的预取，结束时停掉循环。
     addListener(v, "play", syncLoops);
     addListener(v, "playing", syncLoops);
     addListener(v, "pause", function () {
@@ -1998,7 +2046,7 @@
     state.seekTimer = setTimeout(function () {
       state.seeking = false;
       state.lastHitCueIdx = -1; // 跳转后命中下标失效，下次走二分
-      prefetchAround(currentTimeMs(), true); // 立即翻目标位置所在 clip
+      prefetchAround(currentTimeMs(), true, true); // 仅目标块有一次跳过冷却的机会
       requestRender();
       syncLoops();
     }, SEEK_SETTLE_MS);
@@ -2089,17 +2137,19 @@
     //  - 有译文 → 都 false。
     //  - 无译文 + failed(达 maxFails) → 显「翻译失败」。
     //  - 无译文 + 未结案(undefined=未翻 / pending=在翻) → 显「翻译中…」。
-    //  - 无译文 + 已结案(done/error 但该行无译文=覆盖缺口/降级) → 优雅显原文，不再永久转圈(症状1)。
+    //  - error 显示重试提示。done 但该行无译文时只显示原文。
     // fallback 尚在等待完整语义边界，译文层保持空白；只有 semantic 走真实翻译状态。
     var flags = state.segmentationMode !== "fallback" ? Core.clipDisplayFlags(trans, st) : {
       failed: false,
       pending: false,
+      retrying: false,
     };
     var failed = flags.failed;
     var pending = flags.pending;
+    var retrying = !!flags.retrying;
 
     // 命中键：单元下标 + 双语文本 + 状态标记。键未变 → 不动 DOM（idle 零开销）
-    var stTag = pending ? "p" : failed ? "f" : capRetrying ? "r" : "";
+    var stTag = pending ? "p" : failed ? "f" : retrying ? "e" : capRetrying ? "r" : "";
     var key = unitIdx + ":" + sourceText + ":" + (trans || "") + ":" + stTag;
     if (key === lastRenderedKey) return;
     lastRenderedKey = key;
@@ -2107,7 +2157,7 @@
     state.renderer.dataset.tokenStart = String(unit.tokenStart);
     state.renderer.dataset.tokenEnd = String(unit.tokenEnd);
     state.renderer.dataset.sourceFingerprint = unit.sourceFingerprint || "";
-    setRendererText(sourceText, trans, pending, failed, capRetrying);
+    setRendererText(sourceText, trans, pending, failed, capRetrying, retrying);
   }
 
   /**
@@ -2116,7 +2166,7 @@
    *  - pending=true 且无译文时，按配置显示轻量"翻译中…"指示（不闪烁）。
    *  - failed=true 且无译文时，显示「翻译失败」标记（不静默当原文）。
    */
-  function setRendererText(orig, trans, pending, failed, capRetrying) {
+  function setRendererText(orig, trans, pending, failed, capRetrying, retrying) {
     var r = state.renderer;
     if (!r) return;
     // 原文行
@@ -2135,6 +2185,11 @@
       r._trans.textContent = state.accessError ? "翻译接口拒绝访问（" + state.accessError.code + "）" : "翻译失败";
       r._trans.classList.remove("dualsub-hidden", "dualsub-pending", "dualsub-capretry");
       r._trans.classList.add("dualsub-failed");
+    } else if (retrying && config.showLoading && orig) {
+      // v0.11.17：error 退避重试中显「重试中…」，不再整行隐藏
+      r._trans.textContent = "重试中…";
+      r._trans.classList.remove("dualsub-hidden", "dualsub-failed", "dualsub-capretry");
+      r._trans.classList.add("dualsub-pending");
     } else if (capRetrying && config.showLoading && orig) {
       r._trans.textContent = "↻ 后台补译中";
       r._trans.classList.remove("dualsub-hidden", "dualsub-pending", "dualsub-failed");
