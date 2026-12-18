@@ -57,7 +57,7 @@ if(!url.startsWith('https://www.youtube.com/api/timedtext'))return nativeFetch(u
 <script src="/wait-lifecycle.js"></script>
 <script>
 Promise.resolve().then(()=>{
- const Core=window.DualsubCore;let calls=0;if(scenario==='priority-overtake'){const makeGate=Core.makeAdaptiveGate;Core.makeAdaptiveGate=opts=>{const gate=makeGate(opts),run=gate.run.bind(gate);report._gateRunning=0;report._gateStarts=0;gate.run=(fn,priority)=>{report.events.push({type:'gate-queue',priority,t:performance.now()-report.startedAt});return run(async()=>{report._gateRunning++;report._gateStarts++;report.events.push({type:'gate-start',priority,t:performance.now()-report.startedAt});try{return await fn()}finally{report._gateRunning--}},priority)};return gate}};// 这些场景要把前台预取压成"只当前段"，好让 full-SRT 后台批处理可观测。
+ const Core=window.DualsubCore;let calls=0;if(scenario==='priority-overtake'){const makeGate=Core.makeAdaptiveGate;Core.makeAdaptiveGate=opts=>{const gate=makeGate(opts),run=gate.run.bind(gate);report._gateRunning=0;report._gateStarts=0;gate.run=(fn,priority,tag)=>{report.events.push({type:'gate-queue',priority,t:performance.now()-report.startedAt});return run(async()=>{report._gateRunning++;report._gateStarts++;report.events.push({type:'gate-start',priority,t:performance.now()-report.startedAt});try{return await fn()}finally{report._gateRunning--}},priority,tag)};return gate}};// 这些场景要把前台预取压成"只当前段"，好让 full-SRT 后台批处理可观测。
  // 生产调度入口已从 planPrefetch 收敛到 planTranslationWindow，stub 必须跟着改，
  // 否则 stub 形同虚设（实测表现为 full-SRT 批次全被前台预取挤掉）。
  if(['full-srt','full-srt-cancel','priority-overtake'].includes(scenario)){Core.planPrefetch=(idx)=>[idx];Core.planTranslationWindow=(o)=>({plan:[o.currentIdx]})}

@@ -4683,15 +4683,37 @@
         next.resolve();
       }
     }
-    function acquire(priority) {
+    function byPriority(a, b) { return b.priority - a.priority || a.seq - b.seq; }
+    function acquire(priority, tag) {
       if (inFlight < cap) {
         inFlight++;
         return Promise.resolve();
       }
-      return new Promise(function (resolve) {
-        waiters.push({ resolve: resolve, priority: Number(priority) || 0, seq: waiterSeq++ });
-        waiters.sort(function (a, b) { return b.priority - a.priority || a.seq - b.seq; });
+      return new Promise(function (resolve, reject) {
+        waiters.push({ resolve: resolve, reject: reject, priority: Number(priority) || 0, seq: waiterSeq++, tag: tag });
+        waiters.sort(byPriority);
       });
+    }
+    // v0.11.17：seek 后取消不在新窗口内的排队请求（只取消排队者，不动在途）。
+    // 单独标记窗口淘汰，调用方可区分「等重新进入窗口」和需自动重试的中断。
+    function cancelQueued(keepTag, priorityFor) {
+      var kept = [], cancelled = 0;
+      for (var i = 0; i < waiters.length; i++) {
+        var w = waiters[i];
+        if (w.tag == null || keepTag(w.tag)) {
+          if (w.tag != null && priorityFor) w.priority = priorityFor(w.tag);
+          kept.push(w);
+          continue;
+        }
+        cancelled++;
+        var err = new Error("superseded by seek");
+        err.name = "AbortError";
+        err.code = "PREFETCH_EVICTED";
+        w.reject(err);
+      }
+      waiters = kept;
+      if (priorityFor) waiters.sort(byPriority);
+      return cancelled;
     }
     function release() {
       if (inFlight > 0) inFlight--;
@@ -4719,8 +4741,8 @@
       cap = next;
       // cap 缩小不主动放行；在途 release 时按新 cap 自然收敛
     }
-    function run(fn, priority) {
-      return acquire(priority).then(function () {
+    function run(fn, priority, tag) {
+      return acquire(priority, tag).then(function () {
         var p;
         try {
           p = Promise.resolve(fn());
@@ -4743,6 +4765,7 @@
     }
     return {
       run: run,
+      cancelQueued: cancelQueued,
       reportError: reportError,
       recordSuccess: recordSuccess,
       cap: function () {
@@ -5047,15 +5070,17 @@
         var delay = Math.min(cap, baseMs * mult * Math.pow(2, fails - 1));
         nextAt = now + delay;
       },
-      tryRevive: function (now) {
+      tryRevive: function (now, opts) {
         now = now != null ? now : Date.now();
         if (!stopped) return false;
         if (revives >= maxRevives) return false;
+        // v0.11.17：用户主动 seek 是明确的重试意图，允许跳过冷却立即复活，
+        // 但仍计入 maxRevives 总次数上限，防反复 seek 形成 429 风暴。
         // 首次复活也要距进入 stopped 有一个冷却窗：刚被 429 打停的块立刻复活
         // 等于没退避。之后每次复活间隔翻倍。
         var since = revives === 0 ? stoppedAt : lastReviveAt;
         var waitMs = reviveBaseMs * Math.pow(2, revives);
-        if (now - since < waitMs) return false;
+        if (!(opts && opts.immediate) && now - since < waitMs) return false;
         revives++;
         lastReviveAt = now;
         stopped = false;
@@ -5077,6 +5102,7 @@
       get stopped() {
         return stopped;
       },
+      get canRevive() { return stopped && revives < maxRevives; },
       get revives() {
         return revives;
       },
@@ -5118,20 +5144,23 @@
   /**
    * 渲染一个单元时的「译文未到」指示标记（纯函数，v0.3.1 治症状1「永久翻译中」）。
    * 入参：translation（该渲染单元译文，null/"" = 无译文）、clipState（所属 clip 状态）。
-   * 返回 { pending, failed }：
+   * 返回 { pending, failed, retrying }：
    *  - 有译文 → 都 false（正常显示译文）。
    *  - 无译文 + clipState==="failed"(达 maxFails 终态) → failed=true（显「翻译失败」）。
    *  - 无译文 + 未结案(clipState 为 undefined=尚未翻 / "pending"=正在翻) → pending=true（显「翻译中…」）。
-   *  - 无译文 + 已结案("done"/"error"：该行属覆盖缺口或降级，译文确实没有) → 都 false（优雅显原文）。
+   *  - 无译文 + "error" → retrying=true，"done" 有覆盖缺口时只显示原文。
    *    这是关键：旧逻辑 `trans==null && st!=="error" && st!=="failed"` 会让一个 done 但某行缺译文的
    *    clip 永久 pending（UI 永久「翻译中…」）。"done" 已结案 → 不再转圈。
    */
   function clipDisplayFlags(translation, clipState) {
     var hasTrans = translation != null && translation !== "";
-    if (hasTrans) return { pending: false, failed: false };
-    if (clipState === "failed") return { pending: false, failed: true };
-    if (clipState == null || clipState === "pending") return { pending: true, failed: false };
-    return { pending: false, failed: false };
+    if (hasTrans) return { pending: false, failed: false, retrying: false };
+    if (clipState === "failed") return { pending: false, failed: true, retrying: false };
+    if (clipState == null || clipState === "pending") return { pending: true, failed: false, retrying: false };
+    // v0.11.17：error=退避重试中。旧版译文行完全隐藏，用户无法区分
+    // 「没翻」与「重试中」，看起来像译文整行消失；现显「重试中…」。
+    if (clipState === "error") return { pending: false, failed: false, retrying: true };
+    return { pending: false, failed: false, retrying: false };
   }
 
   function findCueIndexAt(cues, ms, hint) {

@@ -2525,7 +2525,7 @@ test("failed 块在播放接近时可限次复活（v0.11.15：当前/下一块�
   assert.ok(revivalAt > 0, "必须显式处理 failed 复活");
   const revival = body.slice(revivalAt, revivalAt + 600);
   assert.match(revival, /priority >= 60/, "当前块(100)与下一块(60)能触发复活，远端预取不能");
-  assert.match(revival, /tryRevive\(\)/, "复活限次/冷却由 backoff.tryRevive 把关");
+  assert.match(revival, /tryRevive\(null, seekRevive/, "复活限次/冷却由 backoff.tryRevive 把关，seek 可立即复活");
   assert.match(revival, /clipRevived\[idx\] = \(state\.clipRevived\[idx\] \|\| 0\) \+ 1/, "复活次数必须记账");
 
   // clipRevived 的生命周期必须与 clipBackoff 一一对应，否则换轨/换配置后记账残留
@@ -2876,6 +2876,29 @@ test("makeBackoff tryRevive：限次+冷却+只返还部分额度（v0.11.15）"
   assert.ok(!bo.tryRevive(stoppedAt + 1e9), "最多 3 次复活，耗尽后永久终态");
   bo.reset();
   assert.equal(bo.revives, 0, "reset 清复活记账");
+});
+
+test("makeBackoff tryRevive immediate：seek 跳过冷却但计入总次数（v0.11.17）", () => {
+  const bo = Core.makeBackoff({ maxFails: 6, baseMs: 2000, maxMs: 30000 });
+  let now = 0;
+  for (let i = 0; i < 6; i++) { bo.fail(now); now += 1000; }
+  assert.ok(bo.stopped);
+  assert.ok(!bo.tryRevive(now + 1000), "自动追上仍走冷却");
+  assert.ok(bo.tryRevive(now + 1000, { immediate: true }), "用户 seek 立即复活");
+  assert.equal(bo.revives, 1, "立即复活计入总次数");
+  bo.fail(now + 2000); bo.fail(now + 3000);
+  assert.ok(bo.stopped);
+  assert.ok(bo.tryRevive(now + 4000, { immediate: true }), "第二次 seek 复活");
+  bo.fail(now + 5000); bo.fail(now + 6000);
+  assert.ok(bo.tryRevive(now + 7000, { immediate: true }), "第三次 seek 复活");
+  bo.fail(now + 8000); bo.fail(now + 9000);
+  assert.ok(!bo.tryRevive(now + 10000, { immediate: true }), "耗尽 3 次后 seek 也不复活（防风暴）");
+});
+
+test("clipDisplayFlags error 显重试中（v0.11.17）", () => {
+  assert.deepEqual(Core.clipDisplayFlags("", "error"), { pending: false, failed: false, retrying: true });
+  assert.deepEqual(Core.clipDisplayFlags("", "failed"), { pending: false, failed: true, retrying: false });
+  assert.deepEqual(Core.clipDisplayFlags("译文", "error"), { pending: false, failed: false, retrying: false });
 });
 
 test("makeBackoff fail 区分 kind：429 退最久、timeout 次之（v0.11.15）", () => {
@@ -3743,6 +3766,21 @@ async function main() {
   releaseBlock();
   await Promise.all([blocker, low, high]);
   assert.deepStrictEqual(order, ["high", "low"]);
+});
+
+await asyncTest("makeAdaptiveGate cancelQueued：seek 取消窗口外排队（v0.11.17）", async () => {
+  const gate = Core.makeAdaptiveGate({ max: 1, min: 1 });
+  let releaseBlock;
+  const blocker = gate.run(() => new Promise((resolve) => { releaseBlock = resolve; }), 100, 5);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const far = gate.run(() => "far", 10, 99);
+  const near = gate.run(() => "near", 60, 6);
+  const farRejected = assert.rejects(far, (e) => e.name === "AbortError");
+  assert.equal(gate.cancelQueued((tag) => tag === 5 || tag === 6), 1, "只取消窗口外排队者");
+  releaseBlock();
+  assert.equal(await near, "near", "窗口内排队者不受影响");
+  await farRejected;
+  await blocker;
 });
 
 test("Phase 3 usage/cache/SRT 运行时契约", () => {
@@ -4897,7 +4935,7 @@ test("buildSrt：兼容 isolated.js 的 start/end 命名", () => {
     const prefetch = src.slice(src.indexOf("function prefetchAround"), src.indexOf("function getBackoff"));
     assert.match(prefetch, /Core\.planTranslationWindow\(/);
     assert.doesNotMatch(prefetch, /maybeAdvanceSemanticInterval|semanticPending|restoreSemantic/);
-    assert.match(prefetch, /translateClip\(plan\[0\], 100\)/);
+    assert.match(prefetch, /translateClip\(plan\[0\], 100, seekRevive\)/);
   })
 
   test("翻译必须始终领先播放：整轨模拟播放，译文边界不得被播放追上", () => {
@@ -5225,14 +5263,17 @@ test("buildSrt：兼容 isolated.js 的 start/end 命名", () => {
     assert.ok(sent.slice(1).every((v) => v === false), "重试及后续请求都不得再带该字段");
   });
 
-  await require("./viewing.test.js")();
+  // 在累加各套件的用例数之前先等零散的异步用例结束。
+  // 否则 `passed += await ...` 会用 await 前的旧值覆盖期间完成的用例。
+  await asyncTest("viewing", require("./viewing.test.js"));
+  await Promise.all(pendingTests);
   require("./transport-config.test.js");
   passed++;
   passed += await require("./playback-lifecycle.test.js")();
+  passed += await require("./prefetch-runtime.test.js")();
   passed += await require("./readability-quality.test.js")();
   passed += await require("./sentence-grouping.test.js")();
   passed += await require("./quantity.test.js")();
-  await Promise.all(pendingTests);
   const waitLifecycle = require("./wait-lifecycle.test.js");
   passed += waitLifecycle.total - waitLifecycle.failed;
   failed += waitLifecycle.failed;

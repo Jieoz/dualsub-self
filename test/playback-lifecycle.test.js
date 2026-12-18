@@ -54,7 +54,7 @@ function seekGap() {
   const clips = Array.from({length: 8}, (_, index) => ({index, startMs:index * 20000, endMs:index * 20000 + 5000}));
   const state = {clips, segmentationMode:"block", lastPrefetchMs:-1e9, timelineEpoch:1, requestGeneration:1};
   const calls = [], timers = [];
-  const context = vm.createContext({Core, state, config:{enabled:true}, currentClipLatencyMs:()=>20000,
+  const context = vm.createContext({Core, state, config:{enabled:true}, currentClipLatencyMs:()=>20000, ensureGate:()=>Core.makeAdaptiveGate({max:1,min:1}),
     translateClip:(idx, priority)=>calls.push({idx, priority}), setTimeout:fn=>timers.push(fn)});
   vm.runInContext(productionFunction("clipIdxAtIn", "async function readVerifiedClipCache") +
     productionFunction("clipIdxAt", "/**") + productionFunction("prefetchAround", "function getBackoff"), context);
