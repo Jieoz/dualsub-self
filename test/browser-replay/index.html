@@ -45,7 +45,48 @@ if(pairedTrack){
 }
 const specialTrack=pairedTrack||fullTrack;
 const staleTrack=fixtureJson3([['stale','first','track']]),freshTrack=fixtureJson3([['fresh','second','track','wins']]);
+// Reproduce /api/timedtext HTTP 200 with no body but a working desktop transcript.
+const transcriptCase=scenario.startsWith('transcript-');
+const transcriptLang=scenario==='transcript-body-mismatch'?'ja':'en';
+if(transcriptCase){
+ const recheck=scenario==='transcript-recheck'||scenario==='transcript-mixed';
+ chrome.i18n={async detectLanguage(text){
+  (report.languageSamples??=[]).push([text.length,text.slice(0,40)]);
+  const language=scenario==='transcript-mixed'&&text.includes('結末')&&text.length<=512?'ja':'en';
+  return {isReliable:!recheck||text.length<=512,languages:[{language,percentage:99}]};
+ }};
+ if(scenario==='transcript-late'){cfg.firstClipSeconds=6;now=11}
+ const watch=document.createElement('ytd-watch-flexy');watch.setAttribute('video-id','fixture-video');
+ document.body.append(watch);watch.append(v.parentElement);v.parentElement.id='movie_player';
+ v.parentElement.getVideoData=()=>({video_id:'fixture-video'});
+ v.parentElement.getOption=()=>({languageCode:scenario==='transcript-wrong-language'?'ja':transcriptLang,kind:'asr'});
+ Object.defineProperty(v,'duration',{value:18});
+ watch.insertAdjacentHTML('beforeend',`<ytd-video-description-transcript-section-renderer><button>Show transcript</button></ytd-video-description-transcript-section-renderer>
+ <ytd-engagement-panel-section-list-renderer visibility="ENGAGEMENT_PANEL_VISIBILITY_HIDDEN"><div id="visibility-button"><button>Close</button></div><yt-item-section-renderer></yt-item-section-renderer></ytd-engagement-panel-section-list-renderer>`);
+ const panel=watch.querySelector('ytd-engagement-panel-section-list-renderer'),section=panel.querySelector('yt-item-section-renderer');
+ const lines=[[.24,'This is a drop of liquid.'],[10.88,'When it hits the surface, it splashes.']];
+ if(recheck){
+  lines[0][1]+=' Water falls on the ground.'.repeat(23);
+  lines[1][1]+=(scenario==='transcript-mixed'?' 日本語の結末です。'.repeat(64):' Observe the splash closely.'.repeat(23));
+ }
+ report.opened=0;report.closed=0;
+ function display(){
+  panel.setAttribute('visibility','ENGAGEMENT_PANEL_VISIBILITY_EXPANDED');
+  section.data={contents:lines.map(([t,text])=>({macroMarkersPanelItemViewModel:{item:{timelineItemViewModel:{contentItems:[{transcriptSegmentViewModel:{simpleText:text}}]}},onTap:{innertubeCommand:{watchEndpoint:{videoId:scenario==='transcript-stale'?'fixture-other':'fixture-video',startTimeSeconds:t}}}}}))};
+  section.innerHTML=lines.map(([t,text])=>`<transcript-segment-view-model><div class="ytwTranscriptSegmentViewModelTimestamp">0:${Math.floor(t).toString().padStart(2,'0')}</div><div class="ytwTranscriptSegmentViewModelTimestampA11yLabel">seconds</div><span class="ytAttributedStringHost">${text}</span></transcript-segment-view-model>`).join('');
+ }
+ watch.querySelector('ytd-video-description-transcript-section-renderer button').onclick=()=>{report.opened++;display()};
+ panel.querySelector('button').onclick=()=>{report.closed++;panel.setAttribute('visibility','ENGAGEMENT_PANEL_VISIBILITY_HIDDEN')};
+ if(scenario==='transcript-existing')display();
+ const main=document.createElement('script');main.src='/main.js';document.head.append(main);
+}
 window.fetch=(u,o)=>{const url=String(u);
+if(transcriptCase&&url.startsWith('https://www.youtube.com/api/timedtext')){
+ report.emptyTrackFetches=++emptyTrackFetches;
+ // Description is still loading at the first recovery opportunity. Only the third fetch exposes its button.
+ if(scenario==='transcript-delayed-button')document.querySelector('ytd-video-description-transcript-section-renderer button').disabled=emptyTrackFetches<3;
+ return Promise.resolve(new Response('',{status:200,headers:{'Content-Type':'text/html'}}))
+}
 // 内容级中文检测场景：轨道元数据声明 en-asr（完全绕过语言码判据），但实际内容是中文。
 // 这是真机上的漏网形状 —— 上传者语言选错/YouTube 给 und/搬运号轨名写中文但码是 en。
 if(scenario==='zh-content-en-code'&&url.startsWith('https://www.youtube.com/api/timedtext')){report.events.push({type:'zh-track-served',t:performance.now()-report.startedAt});return Promise.resolve(new Response(JSON.stringify(fixtureJson3([['大家好，','欢迎','回到','我的','频道'],['今天','我们','要聊','一个','很有','意思的','话题'],['如果','你','喜欢','记得','点赞','订阅'],['我们','下期','再见，','感谢','观看']])),{status:200,headers:{'content-type':'application/json'}}))}
@@ -114,7 +155,7 @@ function capturePaint(sampleType){const o=document.querySelector('.dualsub-orig'
    dispatchEvent(new CustomEvent('__dualsub_rpc_8f3ad7c1b2e94__',{detail:{sender:'main',receiver:'isolated',subject:'update-manifest',content:{site:'netflix',videoId,files:[{code:'en',languageCode:'en',kind:'',url:'https://ipv4-c001-abc-example-isp.1.oca.nflxvideo.net/range/0-99999?o=1&v=2&e=3&t=sig-'+fixture}]}}}));
    return;
   }
-  history.replaceState(null,'','/watch?scenario='+scenario+'&v='+videoId);const params=new URLSearchParams({v:videoId,lang:'en',kind:'asr',pot:'signed',fixture});dispatchEvent(new CustomEvent('__dualsub_rpc_8f3ad7c1b2e94__',{detail:{sender:'main',receiver:'isolated',subject:'update-manifest',content:{site:'youtube',videoId,files:[{code:'en-asr',languageCode:'en',kind:'asr',url:'https://www.youtube.com/api/timedtext?'+params}]}}}))}
+  history.replaceState(null,'','/watch?scenario='+scenario+'&v='+videoId);const params=new URLSearchParams({v:videoId,lang:transcriptLang,kind:'asr',pot:'signed',fixture});dispatchEvent(new CustomEvent('__dualsub_rpc_8f3ad7c1b2e94__',{detail:{sender:'main',receiver:'isolated',subject:'update-manifest',content:{site:'youtube',videoId,files:[{code:transcriptLang+'-asr',languageCode:transcriptLang,kind:'asr',url:'https://www.youtube.com/api/timedtext?'+params}]}}}))}
  window.installWaitLifecycleFixture(Core,scenario,v,report,msg=>new Promise(resolve=>runtimeListener(msg,null,resolve)));
  const s=document.createElement('script');s.src='/isolated.js';s.onload=()=>{setTimeout(()=>sendManifest('fixture-video',scenario==='track-switch-race'?'slowA':'1'),20);if(scenario==='track-switch-race')setTimeout(()=>sendManifest('fixture-video','fastB'),140);if(scenario==='block-cache'){setTimeout(()=>sendManifest('fixture-other'),850);setTimeout(()=>sendManifest('fixture-video'),1450)}
 // spa-switch-stale：只改 URL、**不发新 manifest**，复现真实 SPA 换片窗口。
@@ -175,8 +216,8 @@ if(scenario==='zh-content-en-code')setTimeout(()=>{let n=0;const poll=setInterva
 // 用 URL 做记忆键的实现会在这里 miss 并退化回每轮重拉；用轨道稳定身份做键才守得住。
 sendManifest('fixture-video','rot'+n)},250)},700);
  if(scenario==='disable-inflight')setTimeout(()=>{disableAt=performance.now()-report.startedAt;report.events.push({type:'disable-send',t:disableAt});storageData['dualsub:'+location.origin]={...cfg,enabled:false}; if(runtimeListener)runtimeListener({type:'set-config',config:{enabled:false}},null,r=>{report.events.push({type:'disable-response',t:performance.now()-report.startedAt,response:r,nativeHidden:document.querySelector('.html5-video-player').classList.contains('dualsub-hide-native-captions')});});},scenario==='disable-inflight'?430:3800);
- setTimeout(()=>{if(report.waitLifecycle)return;let pending=runtimeListener?((['full-srt','full-srt-cancel','priority-overtake'].includes(scenario))?3:2):0;const done=()=>{pending--;if(pending<=0){report.nativeRestored=!!document.querySelector('.html5-video-player')&&!document.querySelector('.html5-video-player').classList.contains('dualsub-hide-native-captions');report.finished=true}};if(runtimeListener){runtimeListener({type:'get-state'},null,r=>{report.apiUsage=r&&r.apiUsage;report.segmentationMode=r&&r.segmentationMode;done()});runtimeListener({type:'export-srt'},null,r=>{report.exportSrt=r;done()});if(['full-srt','full-srt-cancel','priority-overtake'].includes(scenario))runtimeListener({type:'full-srt-status'},null,r=>{report.fullSrtStatus=r;done()})}else{report.nativeRestored=true;report.finished=true}// spa-switch-stale 要 2400ms：URL 在 900ms 切换，断言只看 switchAt+600 之后的帧，
+ setTimeout(()=>{if(report.waitLifecycle)return;let pending=runtimeListener?((['full-srt','full-srt-cancel','priority-overtake'].includes(scenario))?3:2):0;const done=()=>{pending--;if(pending<=0){report.nativeRestored=!!document.querySelector('.html5-video-player')&&!document.querySelector('.html5-video-player').classList.contains('dualsub-hide-native-captions');report.finished=true}};if(runtimeListener){runtimeListener({type:'get-state'},null,r=>{report.playbackStatus=r&&r.playbackStatus;report.apiUsage=r&&r.apiUsage;report.segmentationMode=r&&r.segmentationMode;done()});runtimeListener({type:'export-srt'},null,r=>{report.exportSrt=r;done()});if(['full-srt','full-srt-cancel','priority-overtake'].includes(scenario))runtimeListener({type:'full-srt-status'},null,r=>{report.fullSrtStatus=r;done()})}else{report.nativeRestored=true;report.finished=true}// spa-switch-stale 要 2400ms：URL 在 900ms 切换，断言只看 switchAt+600 之后的帧，
 // 落在默认 1800ms 里的话观察窗只剩 300ms —— 残留字幕来不及暴露就收尾了。
-},scenario==='empty-track-retry'?5000:scenario==='empty-track-exhaust'?11000:scenario==='block-long-fallback'?3500:scenario==='disable-inflight'?1500:scenario==='block-failure'?1400:scenario==='wait-config-missing'?12000:scenario==='block-cache'?2600:scenario==='zh-content-en-code'?2600:scenario==='spa-switch-stale'||scenario==='source-lang-chinese'?2400:['full-srt','full-srt-cancel','priority-overtake'].includes(scenario)?5000:1800);
+},['transcript-mixed','transcript-body-mismatch'].includes(scenario)?11000:transcriptCase?4400:scenario==='empty-track-retry'?5000:scenario==='empty-track-exhaust'?11000:scenario==='block-long-fallback'?3500:scenario==='disable-inflight'?1500:scenario==='block-failure'?1400:scenario==='wait-config-missing'?12000:scenario==='block-cache'?2600:scenario==='zh-content-en-code'?2600:scenario==='spa-switch-stale'||scenario==='source-lang-chinese'?2400:['full-srt','full-srt-cancel','priority-overtake'].includes(scenario)?5000:1800);
 });
 </script></body></html>

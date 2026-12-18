@@ -5,7 +5,7 @@ const ROOT=path.resolve(__dirname,"../..");
 const FIX=__dirname;
 const endpoint=process.env.DUALSUB_CDP_URL||"http://172.19.0.33:9222";
 const publicHost=process.env.DUALSUB_REPLAY_HOST||Object.values(os.networkInterfaces()).flat().find(x=>x&&x.family==="IPv4"&&!x.internal&&/^172\./.test(x.address))?.address||"127.0.0.1";
-const scenarios=(process.env.DUALSUB_REPLAY_SCENARIOS||"happy,paired-screens,empty-track-retry,empty-track-exhaust,block-long-fallback,block-failure,seek-race,block-cache,config-race,disable-inflight,track-switch-race,full-srt,full-srt-cancel,priority-overtake,spa-switch-stale,source-lang-chinese,zh-content-en-code,netflix-happy,wait-deadlock,wait-config-missing,wait-playing-hung,wait-paused-autoplay-hung,wait-paused-hung,wait-paused-success,wait-paused-autoplay-success,wait-disable-playing,wait-disable-paused,wait-replace-playing-hung,wait-replace-paused-hung").split(",");
+const scenarios=(process.env.DUALSUB_REPLAY_SCENARIOS||"happy,transcript-late,transcript-delayed-button,transcript-recovery,transcript-existing,transcript-wrong-language,transcript-body-mismatch,transcript-recheck,transcript-mixed,transcript-stale,paired-screens,empty-track-retry,empty-track-exhaust,block-long-fallback,block-failure,seek-race,block-cache,config-race,disable-inflight,track-switch-race,full-srt,full-srt-cancel,priority-overtake,spa-switch-stale,source-lang-chinese,zh-content-en-code,netflix-happy,wait-deadlock,wait-config-missing,wait-playing-hung,wait-paused-autoplay-hung,wait-paused-hung,wait-paused-success,wait-paused-autoplay-success,wait-disable-playing,wait-disable-paused,wait-replace-playing-hung,wait-replace-paused-hung").split(",");
 for(const name of ["index.html","track.json","semantic.json"])assert.ok(fs.existsSync(path.join(FIX,name)),`missing fixture: ${name}`);
 class CDP{constructor(ws){this.ws=ws;this.id=0;this.pending=new Map();this.onEvent=null;ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.id&&this.pending.has(m.id)){const {resolve,reject}=this.pending.get(m.id);this.pending.delete(m.id);m.error?reject(new Error(m.error.message)):resolve(m.result)}else if(m.method&&this.onEvent){this.onEvent(m)}}}send(method,params={},sessionId){return new Promise((resolve,reject)=>{const id=++this.id;this.pending.set(id,{resolve,reject});this.ws.send(JSON.stringify({id,method,params,...(sessionId?{sessionId}:{})}))})}}
 /* 生产 isolated.js 按 location.hostname 选站点适配器，未支持的站点直接退出。
@@ -33,10 +33,42 @@ function fulfillFromDisk(cdp,sessionId,ev){
     body:body.toString("base64")},sessionId).catch(()=>{});
 }
 const mime={".html":"text/html; charset=utf-8",".js":"text/javascript; charset=utf-8",".json":"application/json; charset=utf-8"};
-function fileFor(url){const p=new URL(url,"http://x").pathname;if(p==="/core.js"||p==="/isolated.js")return path.join(ROOT,p.slice(1));return path.join(FIX,p==="/"?"index.html":p.slice(1))}
+function fileFor(url){const p=new URL(url,"http://x").pathname;if(p==="/core.js"||p==="/isolated.js"||p==="/main.js")return path.join(ROOT,p.slice(1));return path.join(FIX,p==="/"?"index.html":p.slice(1))}
 function serve(){return new Promise(resolve=>{const s=http.createServer((req,res)=>{const f=fileFor(req.url);if(!f.startsWith(ROOT)||!fs.existsSync(f)){res.writeHead(404);return res.end("not found")}res.setHeader("content-type",mime[path.extname(f)]||"application/octet-stream");fs.createReadStream(f).pipe(res)});s.listen(0,"0.0.0",()=>resolve(s))})}
 async function connect(){const version=await fetch(endpoint+"/json/version").then(r=>r.json());const ws=new WebSocket(version.webSocketDebuggerUrl.replace(/ws:\/\/[^/]+/,endpoint.replace(/^http/,"ws")));await new Promise((r,j)=>{ws.onopen=r;ws.onerror=j});return new CDP(ws)}
-function check(name,r){if(name!=="wait-deadlock"&&name!=="wait-config-missing")assert.equal(r.finished,true,`${name}: replay did not finish`);assert.deepEqual(r.errors,[],`${name}: browser errors: ${r.errors}`);const expectedWarnings={"block-failure":[/clip 0 翻译失败/],"wait-deadlock":[/clip 0 翻译失败/],"wait-config-missing":[/未配全/],"empty-track-retry":[/字幕轨加载失败\(轨道为空\),第 1 次重试/,/字幕轨加载失败\(轨道为空\),第 2 次重试/],"empty-track-exhaust":[/字幕轨加载失败\(轨道为空\),第 1 次重试/,/字幕轨加载失败\(轨道为空\),第 2 次重试/,/字幕轨加载失败\(轨道为空\),第 3 次重试/,/重试已用尽/]}[name]||[];if(name!=="wait-deadlock"){assert.equal((r.warnings||[]).length,expectedWarnings.length,`${name}: unexpected browser warnings: ${r.warnings}`);expectedWarnings.forEach((pattern,i)=>assert.match(r.warnings[i],pattern,`${name}: warning ${i} drift`))}/* spa-switch-stale 与 empty-track-exhaust 一样，正确结局是「没有可导出快照」：
+function check(name,r){if(name!=="wait-deadlock"&&name!=="wait-config-missing")assert.equal(r.finished,true,`${name}: replay did not finish`);assert.deepEqual(r.errors,[],`${name}: browser errors: ${r.errors}`);if(name.startsWith('transcript-')){
+  const delayed=name==='transcript-delayed-button';
+  const ok=delayed||['transcript-recovery','transcript-existing','transcript-late','transcript-recheck'].includes(name);
+  const exhausted=['transcript-body-mismatch','transcript-mixed'].includes(name);
+  if(delayed)assert(r.exportSrt?.units?.length,'late transcript button left zero subtitle units');
+  assert.equal(r.emptyTrackFetches,delayed?3:ok?2:exhausted?4:3);
+  assert.equal(r.opened,name==='transcript-existing'?0:1);
+  assert.equal(r.closed,r.opened,'only close an owned transcript');
+  assert.equal(r.warnings.length,delayed?2:ok?1:exhausted?4:3);
+  r.warnings.slice(0,3).forEach(w=>assert.match(w,/字幕轨加载失败.轨道为空/));
+  if(exhausted){assert.match(r.warnings[3],/重试已用尽/);assert.equal(r.playbackStatus,'源字幕加载失败');}
+  const units=r.exportSrt?.units||[];
+  if(name==='transcript-body-mismatch')assert.match(r.languageSamples[0][1],/drop of liquid/);
+  if(name==='transcript-recheck'||name==='transcript-mixed'){
+    assert.deepEqual(r.languageSamples.slice(1).map(x=>x[0]),[512,512]);
+    assert.notEqual(r.languageSamples[1][1],r.languageSamples[2][1]);
+    if(ok){assert(units.length);assert(r.events.some(x=>x.type==='translation-start'));return;}
+  }
+  if(!ok){assert.equal(units.length,0);assert(!r.events.some(x=>x.type==='translation-start'));return}
+  if(name==='transcript-late'){
+    assert(r.events.some(x=>x.type==='translation-start'&&/surface/.test(x.first)));
+    assert(!r.events.some(x=>x.type==='translation-start'&&/liquid/.test(x.first)));
+    assert.equal(r.playCalls,1,'late transcript must resume without clip 0');
+    assert(r.paints.some(x=>x.orig && x.trans==='对应的完整译文'));
+    return;
+  }
+  assert(r.exportSrt.ok && units.length);
+  assert.equal(units[0].startMs,240);
+  assert.match(units.map(u=>u.originalText).join(' '),/liquid.*surface/i);
+  assert(r.paints.some(x=>x.orig&&x.trans==='对应的完整译文'));
+  return;
+}
+const expectedWarnings={"block-failure":[/clip 0 翻译失败/],"wait-deadlock":[/clip 0 翻译失败/],"wait-config-missing":[/未配全/],"empty-track-retry":[/字幕轨加载失败\(轨道为空\),第 1 次重试/,/字幕轨加载失败\(轨道为空\),第 2 次重试/],"empty-track-exhaust":[/字幕轨加载失败\(轨道为空\),第 1 次重试/,/字幕轨加载失败\(轨道为空\),第 2 次重试/,/字幕轨加载失败\(轨道为空\),第 3 次重试/,/重试已用尽/]}[name]||[];if(name!=="wait-deadlock"){assert.equal((r.warnings||[]).length,expectedWarnings.length,`${name}: unexpected browser warnings: ${r.warnings}`);expectedWarnings.forEach((pattern,i)=>assert.match(r.warnings[i],pattern,`${name}: warning ${i} drift`))}/* spa-switch-stale 与 empty-track-exhaust 一样，正确结局是「没有可导出快照」：
    换片后状态被清空，导出为空是期望行为而非缺陷。所以走同一个早返回位置，
    在这里做完自己的断言 —— 不给共享 check() 加 scenario 例外分支。 */
 if(name==="spa-switch-stale"){
@@ -123,10 +155,10 @@ if(name==='wait-deadlock'||/^wait-(playing|paused)-/.test(name)){
     assert.equal(w.afterSuccess.plays,autoplay?2:0,`${name}: wrong number of resumes`);
   }else{
     assert.ok(w.beforeCap&&w.beforeCap.elapsed>=35000,`${name}: >=35s observation missing`);
-    assert.equal(w.beforeCap.paused,true,`${name}: released at obsolete 30s cap`);
-    assert.equal(w.beforeCap.plays,autoplay?1:0,`${name}: early resume`);
+    assert.equal(w.beforeCap.paused,userPaused&&!autoplay,`${name}: 30s hard cap did not release (v0.11.18)`);
+    assert.equal(w.beforeCap.plays,userPaused?(autoplay?2:0):1,`${name}: cap resume ownership`);
     assert.ok(w.afterCap&&w.afterCap.elapsed>=120000&&w.afterCap.elapsed<135000,`${name}: cap observation out of bounds`);
-    assert.equal(w.afterCap.paused,userPaused&&!autoplay,`${name}: 120s cap did not release owned pause`);
+    assert.equal(w.afterCap.paused,userPaused&&!autoplay,`${name}: cap did not release owned pause`);
     assert.equal(w.afterCap.plays,userPaused?(autoplay?2:0):1,`${name}: timeout resumed untouched pause or missed owned resume`);
     assert.equal(w.afterCap.retrying,'1',`${name}: cap retry indication missing`);
     if(name==='wait-deadlock')assert.ok(w.requestsBeforeCap>=2,'deadlock: retries never exercised');
@@ -221,7 +253,7 @@ if(name==="priority-overtake"){assert.equal(r.fullSrtStatus&&r.fullSrtStatus.sta
         await cdp.send("Page.navigate",{url:`${origin}/watch?scenario=${name}`},sessionId);
         // Wait fixtures advance Date.now only in their page; retain real timer ticks
         // and allow a bounded observation window, not the obsolete 42s/30s policy.
-        const deadline=Date.now()+(name==="empty-track-exhaust"||name.startsWith('wait-')?14000:6000);
+        const deadline=Date.now()+(name==="empty-track-exhaust"||name.startsWith('wait-')||name.startsWith('transcript-')?14000:6000);
         let report;
         while(Date.now()<deadline){
           await new Promise(r=>setTimeout(r,100));

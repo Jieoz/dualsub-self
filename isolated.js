@@ -120,8 +120,9 @@
     waitPausedAt: null, // 等待起点，与是否由扩展暂停（waitPausedByUs）独立
     waitTimer: null,
     firstClipReady: false,
-    waitPauseGuard: null, // 首块等待期的 play 事件守卫（顶掉 YouTube 自动续播）
-    waitPauseGuardVideo: null,
+    waitGateClipIdx: 0,
+    userPlayIntentAt: null,
+    waitPauseHoldTimer: null,
     clipLatencyEwma: null, // 单 clip 翻译请求延迟 EWMA（recordClipLatency 采样）
     apiUsage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, reasoningTokens: 0, requests: 0 },
     cacheWriteSeq: 0,
@@ -487,6 +488,7 @@
     state.clipInflight = {};
     state.lastHitCueIdx = -1;
     clearRenderer();
+    if (state.waitPausedAt != null) releaseWaitPause();
     loadTrack(track);
   }
 
@@ -509,6 +511,7 @@
     state.trackFailure = null;
     restoreNativeCaptions();
     clearRenderer();
+    if (state.waitPausedAt != null) releaseWaitPause();
   }
 
 
@@ -522,7 +525,123 @@
   /* =====================================================
    * 拉取 + 解析 + 切 clip
    * ===================================================== */
-  async function loadTrack(track, attempt) {
+  // 仅在连续空轨后尝试一次桌面版「显示文字稿」。只接受当前视频、
+  // 原语言、播放器选轨以及面板跳转时间相互匹配的完整行。无逐词时间。
+  var EXPANDED_PANEL = 'ytd-engagement-panel-section-list-renderer[visibility="ENGAGEMENT_PANEL_VISIBILITY_EXPANDED"]';
+  // YouTube 可能根据浏览器首选语言提供文字稿，即使 CC 已经切回原声语言。
+  // 只在本机检查文字稿。语言不明时保留原轨重试，不发送未经核实的内容。
+  async function checkedTranscript(cues, track) {
+    if (!cues.length) return [];
+    var text = cues.map(function (cue) { return cue.content; }).join("\n");
+    var expected = track.languageCode.split("-")[0].toLowerCase();
+    async function languageOf(sample) {
+      var result = await chrome.i18n.detectLanguage(sample);
+      var primary = result?.languages?.[0]?.language;
+      return result?.isReliable && primary && primary !== "und" ? primary.split("-")[0].toLowerCase() : null;
+    }
+    var languages = [await languageOf(text.slice(0, 8192))];
+    // 长篇日文可能整体判为不可靠。取互不重叠的首尾两段，均确认同一源语言才采用。
+    if (!languages[0] && text.length >= 1024) {
+      languages = await Promise.all([languageOf(text.slice(0, 512)), languageOf(text.slice(-512))]);
+    }
+    if (languages.some(function (lang) { return lang && lang !== expected; })) {
+      return [];
+    }
+    if (languages.includes(null)) {
+      return [];
+    }
+    return cues;
+  }
+
+  function readPeer(subject, payload) {
+    var reply = null;
+    function receive(ev) {
+      var d = ev.detail;
+      if (d?.sender === RPC_PEER && d.receiver === SENDER && d.subject === subject) reply = d.content;
+    }
+    // CustomEvent 同步往返。只在本次调用内监听，拒收迟到的结果。
+    window.addEventListener(CHANNEL, receive);
+    try { sendToPeer(subject, payload); }
+    finally { window.removeEventListener(CHANNEL, receive); }
+    return reply;
+  }
+
+  function transcriptCues(panel, track, videoId, rows) {
+    var timing = readPeer("transcript-timing", { videoId: videoId });
+    if (["no-selected-track", "translated-track"].includes(timing?.failure)) {
+      return [];
+    }
+    var duration = Math.floor(videoEl()?.duration * 1000);
+    if (!Number.isSafeInteger(duration) || duration <= 0 || timing?.videoId !== videoId ||
+        !Array.isArray(timing.starts) || timing.starts.length !== rows.length ||
+        panel.querySelector('input[type="search"], input[role="searchbox"]')?.value) return [];
+    if (timing.languageCode !== track.languageCode || timing.kind !== track.kind) {
+      return [];
+    }
+    var cues = [], size = 0;
+    for (var i = 0; i < rows.length; i++) {
+      var text = rows[i].querySelector(".ytAttributedStringHost")?.textContent.trim();
+      var start = timing.starts[i];
+      var end = i + 1 < rows.length ? timing.starts[i + 1] : duration;
+      if (!text || text.length > 4096 || (size += text.length) > 1500000 ||
+          !Number.isSafeInteger(start) || start < 0 || start >= end || start >= duration) return [];
+      cues.push({ start: start, end: end, duration: end - start, content: text });
+    }
+    return cues;
+  }
+
+  async function recoverTranscript(track, current, recovery) {
+    var videoId = state.videoId;
+    var watch = document.querySelector("#movie_player")?.closest("ytd-watch-flexy");
+    if (!watch || watch.getAttribute("video-id") !== videoId || currentPageVideoId() !== videoId) return [];
+    if (state.tracks.some(function (t) { return t.kind === "asr" && t.languageCode.split("-")[0] !== track.languageCode.split("-")[0]; })) return [];
+    var panel = watch.querySelector(EXPANDED_PANEL);
+    var owned = !panel;
+    var button = watch.querySelector("ytd-video-description-transcript-section-renderer button");
+    if (owned && (!button || button.disabled)) return [];
+    if (panel && !panel.querySelector("transcript-segment-view-model")) return [];
+    // 用户在面板上操作后立即交还控制权，用户本来就打开的面板也不收起。
+    // 入口可能比轨道清单晚到。只有真正开始读面板以后才消耗这次恢复机会。
+    recovery.started = true;
+    var touched = false;
+    function onInput(e) {
+      if (e.isTrusted && e.target?.closest?.(EXPANDED_PANEL)) touched = true;
+    }
+    document.addEventListener("pointerdown", onInput, true);
+    document.addEventListener("keydown", onInput, true);
+    document.addEventListener("wheel", onInput, { capture: true, passive: true });
+    try {
+      if (owned) button.click();
+      var previous = 0;
+      for (var n = 0; n < 32; n++) {
+        await new Promise(function (resolve) { setTimeout(resolve, 150); });
+        if (touched || !current() || currentPageVideoId() !== videoId || watch.getAttribute("video-id") !== videoId) return [];
+        var active = watch.querySelector(EXPANDED_PANEL);
+        if (panel && panel !== active) return [];
+        if (!active) continue;
+        panel = active;
+        var rows = panel.querySelectorAll("transcript-segment-view-model");
+        if (!rows.length || rows.length > 12000) continue;
+        if (previous === rows.length) {
+          var cues = transcriptCues(panel, track, videoId, rows);
+          var checked = await checkedTranscript(cues, track);
+          return !touched && current() && panel === watch.querySelector(EXPANDED_PANEL) ? checked : [];
+        }
+        previous = rows.length;
+      }
+      return [];
+    } finally {
+      document.removeEventListener("pointerdown", onInput, true);
+      document.removeEventListener("keydown", onInput, true);
+      document.removeEventListener("wheel", onInput, true);
+      if (owned && !touched && panel?.matches(EXPANDED_PANEL) && currentPageVideoId() === videoId &&
+          watch.getAttribute("video-id") === videoId && panel.querySelector("transcript-segment-view-model")) {
+        panel.querySelector("#visibility-button button")?.click();
+      }
+    }
+  }
+
+  async function loadTrack(track, attempt, recovery = {}) {
     var trackUrl = track && track.url;
     attempt = attempt || 0;
     function trackRequestCurrent(context) {
@@ -544,14 +663,10 @@
         state.trackRetryTimer = null;
         if (epochAtSchedule !== state.timelineEpoch) return;
         if (!state.activeTrack || state.activeTrack.url !== trackUrl) return;
-        loadTrack(track, attempt + 1);
+        loadTrack(track, attempt + 1, recovery);
       }, delay);
     }
     state.firstClipReady = false;
-    state.waitPausedByUs = false;
-    state.waitPausedVideo = null;
-    state.waitPausedAt = null;
-    clearWaitTimer();
     clearTrackRetryTimer();
     var requestContext = beginRuntimeRequest();
     try {
@@ -568,11 +683,16 @@
       }
       var text = await resp.text();
       if (!trackRequestCurrent(requestContext)) return;
+      var cues = Core.cleanupCues(Core.parseSubtitleText(text));
+      if (!cues.length && SITE.id === "youtube" && attempt >= 1 && !recovery.started && !text.trim()) {
+        var expectedVideo = state.videoId;
+        var recovered = await recoverTranscript(track, function () { return trackRequestCurrent(requestContext); }, recovery);
+        if (!trackRequestCurrent(requestContext) || currentPageVideoId() !== expectedVideo) return;
+        cues = Core.cleanupCues(recovered);
+        if (cues.length) console.info("[dualsub] 使用 YouTube 文字稿，行数", cues.length);
+      }
       endRuntimeRequest(requestContext);
       requestContext = null;
-      // 解析器按文档实际内容选（json3 / vtt / ttml），不按站点硬派发
-      var cues = Core.parseSubtitleText(text);
-      cues = Core.cleanupCues(cues);
       if (!cues.length) {
         // 200 + 合法 JSON 但没有任何字幕内容 —— 典型的限流/降级响应,重试通常能拿到真轨
         retryLater("轨道为空");
@@ -758,7 +878,9 @@
           var result = await Core.translateContextBlock({
             cues: clip.cues,
             previousSpeech: clip.previousSpeech,
-            bypassBoundary: clip.index === 0,
+            // 从中途打开时，放行所需的两块也沿用首屏整句翻译，避免先排队做额外分句请求。
+            bypassBoundary: clip.index === 0 || (state.waitPausedAt != null &&
+              (clip.index === state.waitGateClipIdx || clip.index === state.waitGateClipIdx + 1)),
             apiBaseUrl: identity.apiBaseUrl, apiMode: identity.apiMode,
             apiKey: identity.apiKey,
             apiModel: identity.apiModel,
@@ -905,29 +1027,14 @@
     state.clipRevived = {};
     state.clipInflight = {};
     state.lastHitCueIdx = -1;
-    // 新一代时间轴 = 旧的放行资格全部作废。实测 YouTube 会二次投递 manifest：第一代
-    // 数据凑齐放行门槛（firstClipReady=true，guard 撤了，视频续播），紧接着第二代把
-    // clipUnits/clipState 清空重翻，但 firstClipReady 没人重置——等待期守卫就此失效，
-    // 用户看着 10-15s 的「翻译中」。这里按 waitForFirstTranslation 语义重置：新代次
-    // 重新走 等待→放行 全流程。
-    if (config.waitForFirstTranslation) {
-      state.firstClipReady = false;
-      state.waitPausedByUs = false;
-      state.waitPausedVideo = null;
-      // 硬上限计时一并重置：deadline 的 cap 是「本代等待不超过 120s」，不是「从上次
-      // 暂停起算」——换代后沿用旧时间戳会让 cap 立即判超（clip0State=undefined 时
-      // 直接放行，守卫撤掉，视频带着「翻译中」跑十几秒，实测 4 代连续换代的场景）。
-      state.waitPausedAt = config.waitForFirstTranslation ? Date.now() : null;
-    }
+    state.firstClipReady = false;
     sendToPeer("manifest-ack", { videoId: state.videoId }); // 让 main.js 停止重发
     rebuildRenderTimeline();
     ensureRenderer();
     bindVideo();
+    state.waitGateClipIdx = clipIdxAt(currentTimeMs());
+    if (config.waitForFirstTranslation) maybePauseForFirstTranslation(state.waitGateClipIdx);
     prefetchAround(currentTimeMs(), true);
-    // waitForFirstTranslation 的暂停必须在 manifest 落地那一刻就触发，不能等 clip0 请求
-    // 发出才触发：实测从 installCueTimeline 到 translateClip 进入之间视频还在播，
-    // 用户多看 3-12s 无字幕内容。此刻暂停 + play 守卫接管，直到首块落地。
-    if (config.waitForFirstTranslation) maybePauseForFirstTranslation(0);
     requestRender();
     return true;
   }
@@ -983,148 +1090,103 @@
   }
 
   function removeWaitPauseGuard() {
-    if (state.waitPauseHoldTimer) {
-      clearInterval(state.waitPauseHoldTimer);
-      state.waitPauseHoldTimer = null;
-    }
-    if (state.waitPauseGuard && state.waitPauseGuardVideo) {
-      try { state.waitPauseGuardVideo.removeEventListener("play", state.waitPauseGuard); } catch (e) {}
-    }
-    state.waitPauseGuard = null;
-    state.waitPauseGuardVideo = null;
+    if (state.waitPauseHoldTimer != null) clearInterval(state.waitPauseHoldTimer);
+    state.waitPauseHoldTimer = null;
+    state.userPlayIntentAt = null;
   }
 
-  /**
-   * 首块等待期的续播压制：firstClipReady 之前，任何来源的续播（YouTube 自动播放、
-   * 用户点播放键、播放器换 video 元素）都被立刻按回去。用户在等待期看到的画面是
-   * 冻结的当前帧 + 原文 + 「翻译中…」占位，首块落地后 maybeResumeAfterFirstTranslation
-   * 精确续播并停表。
-   *
-   * 实现是 250ms 轮询而不是 play 事件监听：实测 YouTube 续播不总在 video 元素上派发
-   * play 事件（自家状态机直接驱动，且可能替换 video 元素），事件守卫两次都被逃逸
-   * （守卫挂上后 2-4s 内 ct 继续走）。轮询每次都重新 videoEl()，元素替换也罩得住；
-   * 暂停所有权另存实际元素，绝不因为查询结果改变而把续播权转给新元素。
-   * 只在 waitForFirstTranslation 开启且首块未就绪时有意义；重复启动幂等。
-   */
+  // 只记录当前视频在首译等待期间的手势。实际 play 到达后再交还播放权。
+  function markUserPlayIntent() {
+    if (state.waitPausedAt != null && !state.firstClipReady) state.userPlayIntentAt = Date.now();
+  }
+  function acceptUserPlay(el) {
+    if (!el || el.paused || el !== videoEl() || state.userPlayIntentAt == null ||
+        Date.now() - state.userPlayIntentAt > 1000) return false;
+    releaseWaitPause({ retrying: true });
+    return true;
+  }
+
+  function holdWaitPause() {
+    var el = videoEl();
+    if (state.waitPausedVideo !== el) {
+      state.waitPausedByUs = false;
+      state.waitPausedVideo = null;
+    }
+    if (!el || el.paused || acceptUserPlay(el)) return;
+    try {
+      el.pause();
+      if (el.paused) { state.waitPausedByUs = true; state.waitPausedVideo = el; }
+      // 占位也走当前帧的时间轴。拖动中留空，段内跳转不闪现段首句。
+      requestRender();
+    } catch (e) { console.warn("[dualsub] wait guard pause failed", e); }
+  }
+
   function installWaitPauseGuard() {
-    if (state.waitPauseHoldTimer) return;
-    state.waitPauseHoldTimer = setInterval(function () {
-      if (config.enabled === false || !config.waitForFirstTranslation || state.firstClipReady) { removeWaitPauseGuard(); return; }
-      var el = videoEl();
-      if (state.waitPausedVideo && state.waitPausedVideo !== el) {
-        state.waitPausedByUs = false;
-        state.waitPausedVideo = null;
-      }
-      if (el && !el.paused) {
-        try {
-          el.pause();
-          if (el.paused) { state.waitPausedByUs = true; state.waitPausedVideo = el; }
-        } catch (e) { console.warn("[dualsub] wait guard pause failed", e); }
-        // 续播被顶掉的这几百毫秒里 renderer 可能被 native 层改写，重铺等待占位
-        setRendererText((state.renderUnits[0] && state.renderUnits[0].originalText) || "", "", true, false);
-      }
-    }, 250);
-  }
-
-  /**
-   * 「等首块译文」的兜底解锁，不是等待上限。
-   *
-   * 曾经这里是固定 8000ms 死超时：到点无条件恢复播放。但首块真实耗时实测
-   * 12.7s / 18.0s / 23.6s（gpt-5.4-mini，DGdsIrAjp3k 首块 7 条 cue）—— 三次全部超过
-   * 8s，于是自动暂停几乎每次都在译文到达前就放行了，等于这个功能没生效。
-   *
-   * 固定时长猜不中：网关快慢、块大小、模型都在变。所以改成等真实完成信号 ——
-   * 首块 done 时 maybeResumeAfterFirstTranslation 立即恢复播放（那才是正常路径）；
-   * 这个定时器只负责「翻译已经不在跑了」时别把视频永久卡住。到点仍在翻译中就继续等。
-   */
-  function scheduleWaitDeadline() {
-    var ms = Number(config.waitForFirstTranslationCheckMs);
-    if (!Number.isFinite(ms) || ms <= 0) ms = 2000;
-    state.waitTimer = setTimeout(function () {
-      state.waitTimer = null;
-      if (state.firstClipReady) return;
-      // 硬上限：只兜真正的僵尸态（死路判定覆盖不了的场景）。翻译故障/端点异常
-      // 已由下方 deadEnd 精确放行；活重试场景下放行视频只会让用户看「翻译中」跑，
-      // 比停在当前帧更差——waitForFirstTranslation 的产品语义就是等到能播为止。
-      // cap 从 30s 提到 120s，正常慢块（实测最慢 23.6s）与慢重试（~35s）都不触发。
-      if (state.waitPausedAt != null && Date.now() - state.waitPausedAt > FIRST_WAIT_HARD_CAP_MS * 4) {
-        releaseWaitPause({ retrying: true });
-        return;
-      }
-      // 首块仍在正常翻译中（排队/在飞/等重试）→ 继续等，不放行。
-      // 放行条件与 maybeResumeAfterFirstTranslation 的放行门槛完全一致（clip0+clip1，
-      // 单 clip 轨退化为 clip0）：deadline 提前放行而门槛没到，视频就会带着「翻译中」
-      // 恢复播放——实测 clip0 先落地、clip1 还在飞时 deadline 判 stillWorking=false
-      // 直接 release，守卫撤掉，用户看 12-15s 假卡顿。
-      // 只在真正的死路（配置残缺/退避耗尽，重试已无意义）才提前放行解死锁。
-      var gateReady = state.clipUnits[0] && state.clipUnits[0].length > 0 &&
-        (state.clips.length <= 1 || (state.clipUnits[1] && state.clipUnits[1].length > 0));
-      if (gateReady) {
-        maybeResumeAfterFirstTranslation(0);
-        return;
-      }
-      var backoff0 = getBackoff(0);
-      var retryPossible = !!config.apiBaseUrl && !!config.apiModel && !!config.apiKey && !(backoff0 && backoff0.stopped);
-      var deadEnd = !retryPossible ||
-        (state.clipState[0] === "failed" && !(backoff0 && !backoff0.stopped)) ||
-        (state.clipState[1] === "failed" && !(getBackoff(1) && !getBackoff(1).stopped));
-      if (deadEnd) {
+    if (state.waitPauseHoldTimer != null) return;
+    var guard = state.waitPauseHoldTimer = setInterval(function () {
+      if (guard !== state.waitPauseHoldTimer) return;
+      if (config.enabled === false || !config.waitForFirstTranslation || state.firstClipReady) {
         releaseWaitPause();
         return;
       }
-      // 还活着（在飞/排队/等重试/刚换代还没起步）→ 继续等。
-      scheduleWaitDeadline();
-    }, ms);
-  }
-  function maybePauseForFirstTranslation(clipIdx) {
-    if (config.enabled === false || state.accessError || !config.waitForFirstTranslation) { return; }
-    if (state.firstClipReady) { return; }
-    if (clipIdx !== 0) { return; }
-    // 等待从进入本代开始计时，不依赖视频当前是否暂停。重试/守卫接管不得续期。
-    if (state.waitPausedAt == null) state.waitPausedAt = Date.now();
-    if (state.waitTimer == null) scheduleWaitDeadline();
-    // 守卫无条件先挂上：不管视频此刻是播是停。实测冷启动时 clip0 开始翻译的瞬间视频
-    // 恰好是暂停态（YouTube 播放器自己的就绪暂停），旧代码在这里直接 return，守卫没挂，
-    // 随后 YouTube 自动续播就逃逸了——视频继续播 11-17s 的「翻译中」。守卫的生命周期
-    // 只由 firstClipReady 决定（release/maybeResume 移除），与挂上瞬间的播放态无关。
-    installWaitPauseGuard();
-    var v = videoEl();
-    if (!v || v.paused) { return; }
-    try {
-      v.pause();
-      if (v.paused) { state.waitPausedByUs = true; state.waitPausedVideo = v; }
-      setRendererText((state.renderUnits[0] && state.renderUnits[0].originalText) || "", "", true, false);
-    } catch (e) { console.warn("[dualsub] first translation pause failed", e); }
-  }
-  function maybeResumeAfterFirstTranslation(clipIdx) {
-    if (clipIdx !== 0) return;
-    // 放行门槛不只看 clip0：恢复播放的瞬间 ct 往往已越过 clip0 边界（等待期 YouTube
-    // 自动续播 + 放行后 guard 已撤），若 clip1 尚未落地，用户立刻又看 10-15s「翻译中」
-    // （实测 4 次冷启动全部复现）。要求当前自适应预取窗口内的 clip 全部就绪才放行——
-    // 它们是同一批并发请求，多等的只是彼此的延迟差，通常 <3s；换来的是恢复后
-    // 永不再见「翻译中」。窗口还没铺开（clips<=1）退回只看 clip0。
-    var gate = Math.min(1, state.clips.length - 1);
-    for (var gi = 0; gi <= gate; gi++) {
-      if (!state.clipUnits[gi] || !state.clipUnits[gi].length) {
-        state.firstClipReady = false; // 已到但邻居没好：保持等待，由邻居的 apply 回调再进来
-        return;
-      }
-    }
-    state.firstClipReady = true;
-    state.waitPausedAt = null;
-    clearWaitTimer();
-    removeWaitPauseGuard();
-    // deferRender 的缓存命中路径 apply 后不重建渲染时间轴，依赖后续 rebuild 触发器；
-    // 放行恢复播放前必须自己刷一次，否则 renderer 继续显「翻译中…」直到下一个
-    // 无关的 rebuild 才翻身（实测 warm-cache 冷启动 20s 的假卡顿全是这条路径）。
-    rebuildRenderTimeline();
-    requestRender();
-    onRenderTick(); // 立即重画一帧：checkMs 节流下 requestRender 可能要 2-3s 后才轮到，
-    // 恢复播放的头几秒用户会看到上一帧的「翻译中…」残留（实测 3s）。
-    resumeOwnedWaitVideo();
+      holdWaitPause();
+    }, 250);
   }
 
-  // 暂停、位置节流与派发必须检查同一动态窗口。延迟升高时，停在原地也会有新任务。
+  function waitGateReady(gate) {
+    return !!(state.clipUnits[gate]?.length &&
+      (gate + 1 >= state.clips.length || state.clipUnits[gate + 1]?.length));
+  }
+
+  function scheduleWaitDeadline() {
+    var ms = Number(config.waitForFirstTranslationCheckMs);
+    if (!Number.isFinite(ms) || ms <= 0) ms = 2000;
+    // 最后一次检查精确排到上限，重试和拖动都不重置起点。
+    var remaining = FIRST_WAIT_HARD_CAP_MS - (Date.now() - state.waitPausedAt);
+    var timer = state.waitTimer = setTimeout(function () {
+      if (state.waitTimer !== timer) return;
+      state.waitTimer = null;
+      if (state.firstClipReady) return;
+      if (Date.now() - state.waitPausedAt >= FIRST_WAIT_HARD_CAP_MS) {
+        releaseWaitPause({ retrying: true });
+        return;
+      }
+      if (state.seeking) { scheduleWaitDeadline(); return; }
+      var gate = state.waitGateClipIdx;
+      if (waitGateReady(gate)) {
+        maybeResumeAfterFirstTranslation(gate);
+        return;
+      }
+      var deadEnd = !config.apiBaseUrl || !config.apiModel || !config.apiKey ||
+        state.clipState[gate] === "failed" || state.clipState[gate + 1] === "failed" ||
+        getBackoff(gate).stopped || (gate + 1 < state.clips.length && getBackoff(gate + 1).stopped);
+      if (deadEnd) { releaseWaitPause(); return; }
+      scheduleWaitDeadline();
+    }, Math.min(ms, Math.max(0, remaining)));
+  }
+
+  function maybePauseForFirstTranslation(clipIdx) {
+    if (config.enabled === false || state.accessError || !config.waitForFirstTranslation ||
+        state.firstClipReady || clipIdx < 0 || clipIdx >= state.clips.length) return;
+    state.waitGateClipIdx = clipIdx;
+    if (!state.seeking && waitGateReady(clipIdx)) {
+      maybeResumeAfterFirstTranslation(clipIdx);
+      return;
+    }
+    if (state.waitPausedAt == null) state.waitPausedAt = Date.now();
+    if (state.waitTimer == null) scheduleWaitDeadline();
+    installWaitPauseGuard();
+    holdWaitPause();
+  }
+
+  function maybeResumeAfterFirstTranslation(clipIdx) {
+    var gate = state.waitGateClipIdx;
+    if (state.firstClipReady || state.seeking || (clipIdx !== gate && clipIdx !== gate + 1)) return;
+    if (!waitGateReady(gate)) return;
+    // 缓存命中可能延迟重建。先更新字幕，再释放自己持有的暂停。
+    rebuildRenderTimeline();
+    releaseWaitPause();
+  }
   function prefetchWindowIncomplete(plan) {
     return plan.some(function (idx) {
       var st = state.clipState[idx];
@@ -1267,7 +1329,7 @@
     state.clipInflight[idx] = true;
     try {
       state.clipState[idx] = "pending";
-      if (idx === 0) { maybePauseForFirstTranslation(0); }
+      if (idx === (state.waitGateClipIdx || 0)) { maybePauseForFirstTranslation(idx); }
       var result = await loadOrTranslateClip(clip, segmentationModeAtStart, priority);
       if (requestGeneration !== state.requestGeneration || timelineEpoch !== state.timelineEpoch || segmentationModeAtStart !== state.segmentationMode) return;
       applyBlockUnits(idx, clip, result.key, result.units, { skipCacheWrite: true });
@@ -1343,9 +1405,9 @@
       state.clipUnits[idx] = units;
       state.clipState[idx] = "done";
       // 译文回来了，cap 角标使命结束（渲染循环按 unit 状态走，标记只是冗余保险）
-      if (state.renderer) { try { delete state.renderer.dataset.capRetrying; } catch (e) {} }
+      if (state.renderer && idx === state.waitGateClipIdx) delete state.renderer.dataset.capRetrying;
       // 邻居落也可能凑齐放行门槛（clip0 先到但 clip1 未好时在等 clip1）
-      if (idx === 0 || idx === 1) maybeResumeAfterFirstTranslation(0);
+      maybeResumeAfterFirstTranslation(idx);
       backoff.reset();
       if (!opts.skipCacheWrite) console.warn("[dualsub] block units without normalized segments are not cached");
       if (!opts.deferRender) {
@@ -2009,7 +2071,22 @@
     state.videoEl = v;
 
     // 暂停时只保留未完成的预取，结束时停掉循环。
-    addListener(v, "play", syncLoops);
+    addListener(v, "play", function () { acceptUserPlay(v); syncLoops(); });
+    addListener(document, "pointerdown", function (e) {
+      if (!e.isTrusted || e.button !== 0 || !v.paused || state.waitPausedAt == null) return;
+      var t = e.target;
+      if (t === v || t?.closest?.(".ytp-play-button, .ytp-large-play-button, [data-uia='control-play-pause']")) markUserPlayIntent();
+    }, true);
+    addListener(document, "keydown", function (e) {
+      if (!e.isTrusted || e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.isComposing ||
+          !v.paused || state.waitPausedAt == null || ![" ", "k", "K"].includes(e.key)) return;
+      var t = e.target;
+      if (!t || t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) ||
+          t.closest?.('[role="textbox"], [role="searchbox"], [role="combobox"]')) return;
+      if (t === v || t === document.body || t === document.documentElement ||
+          (t.closest?.(".html5-video-player, .watch-video")?.contains(v) &&
+           (!t.closest?.('button, [role="button"]') || t.closest?.(".ytp-play-button")))) markUserPlayIntent();
+    }, true);
     addListener(v, "playing", syncLoops);
     addListener(v, "pause", function () {
       onRenderTick(); // 暂停瞬间补刷一帧，保证停在正确字幕
@@ -2029,8 +2106,8 @@
     });
 
     if (continueWait) {
-      state.waitPausedAt = waitStartedAt; // 换元素不是新一代等待，不续期 120s cap
-      maybePauseForFirstTranslation(0);
+      state.waitPausedAt = waitStartedAt;
+      maybePauseForFirstTranslation(clipIdxAt(currentTimeMs()));
     }
     syncLoops();
     onRenderTick(); // 立即渲染一帧（暂停在某处加载时也能先显原文）
@@ -2038,6 +2115,10 @@
 
   function onSeeking() {
     state.seeking = true;
+    // v0.11.18：seek 开始立即清旧渲染，防暂停期间旧句与落点句交替闪现。
+    lastRenderedKey = "";
+    state.lastHitCueIdx = -1;
+    if (typeof setRendererText === "function") setRendererText("", "", false);
     if (state.seekTimer != null) clearTimeout(state.seekTimer);
   }
   function onSeeked() {
@@ -2046,7 +2127,10 @@
     state.seekTimer = setTimeout(function () {
       state.seeking = false;
       state.lastHitCueIdx = -1; // 跳转后命中下标失效，下次走二分
-      prefetchAround(currentTimeMs(), true, true); // 仅目标块有一次跳过冷却的机会
+      lastRenderedKey = "";
+      var ms = currentTimeMs();
+      if (!state.firstClipReady && state.waitPausedAt != null) maybePauseForFirstTranslation(clipIdxAt(ms));
+      prefetchAround(ms, true, true); // 仅目标块有一次跳过冷却的机会
       requestRender();
       syncLoops();
     }, SEEK_SETTLE_MS);
@@ -2177,7 +2261,7 @@
     if (trans) {
       r._trans.textContent = trans;
       r._trans.classList.remove("dualsub-hidden", "dualsub-pending", "dualsub-failed", "dualsub-capretry");
-    } else if (pending && config.showLoading && orig) {
+    } else if (pending && !capRetrying && config.showLoading && orig) {
       r._trans.textContent = "翻译中…";
       r._trans.classList.remove("dualsub-hidden", "dualsub-failed", "dualsub-capretry");
       r._trans.classList.add("dualsub-pending");
@@ -2263,7 +2347,8 @@
         playbackStatus: !config.enabled ? "已关闭" : state.accessError ? state.accessError.message + "。保存设置后重试" : state.trackFailure ? "源字幕加载失败" : !state.videoId ? "等待播放器提供字幕" :
           !state.tracks.length ? "等待源字幕" : !state.activeTrack ? (state.tracks.some(function (t) { return t.pending; }) ? "等待所选语言的源字幕" : "当前没有需要翻译的源字幕") :
           !state.cues.length ? "正在读取源字幕" : !config.apiBaseUrl || !config.apiKey || !config.apiModel ? "请配置翻译 API" :
-          state.firstClipReady ? "双语字幕已就绪" : "正在等待首段译文",
+          state.waitPausedAt != null ? "正在等待首段译文" :
+          state.clipState[clipIdxAt(currentTimeMs())] === "done" ? "双语字幕已就绪" : "后台补译中",
         apiUsage: Object.assign({}, state.apiUsage),
       });
       return true;
@@ -2285,6 +2370,7 @@
       var prevReasoning = config.reasoningEffort;
       var prevMaxLineChars = config.maxLineChars;
       config = Core.migrateConfig(Object.assign({}, config, msg.config || {}));
+      if (config.enabled && !config.waitForFirstTranslation && state.waitPausedAt != null) releaseWaitPause();
       saveConfig();
       // 样式即时生效
       applyStyleVars();

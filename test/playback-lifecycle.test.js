@@ -123,7 +123,7 @@ function waitFixture(initialPaused = false) {
     setTimeout:(fn,ms)=>{timers.set(++id,{fn,ms,due:now+ms,interval:false});return id;},
     setInterval:(fn,ms)=>{timers.set(++id,{fn,ms,due:now+ms,interval:true});return id;},
     clearTimeout:k=>timers.delete(k), clearInterval:k=>timers.delete(k),
-    videoEl:()=>current, getBackoff:()=>({stopped:false}), setRendererText(){}, requestRender(){}, rebuildRenderTimeline(){}, onRenderTick(){},
+    videoEl:()=>current, clipIdxAt:()=>0, currentTimeMs:()=>0, getBackoff:()=>({stopped:false}), setRendererText(){}, requestRender(){}, rebuildRenderTimeline(){}, onRenderTick(){},
     stopRenderLoop(){},stopPrefetchLoop(){},stopRetryScheduler(){},clearTrackRetryTimer(){},
     clearRenderer(){cleared++;state.renderer=null;},restoreNativeCaptions(){restored++;},
     document:new EventTarget(),syncLoops(){syncs++;},onSeeking(){},onSeeked(){}});
@@ -188,12 +188,73 @@ function replacementWaiting() {
   f.context.maybeResumeAfterFirstTranslation(0);
   assert.equal(replacement.plays,0,"success resumed a different element than the paused owner");
 }
+function playIntent() {
+  for (const [label, fields, expected] of [
+    ["typing", {key:" ", target:{isContentEditable:true}}, false],
+    ["search", {key:"k", target:{tagName:"INPUT"}}, false],
+    ["modifier", {key:"k", ctrlKey:true}, false],
+    ["synthetic", {key:" ", isTrusted:false}, false],
+    ["space", {key:" "}, true], ["k", {key:"K"}, true],
+    ["video", {type:"pointerdown", button:0}, true],
+    ["context menu", {type:"pointerdown", button:2}, false],
+  ]) {
+    const f=waitFixture(); f.context.maybePauseForFirstTranslation(0);
+    const e={type:"keydown",target:f.old,isTrusted:true,...fields};
+    // Exercise the handlers actually bound to this video. A real DOM dispatch cannot fake isTrusted.
+    const binding=f.state.listeners.find(l=>l.type===e.type && l.target===f.context.document);
+    assert(binding, label); binding.fn(e); f.old.play();
+    if (expected) assert.equal(f.state.firstClipReady,true,label+" was delayed until polling");
+    f.advance(300);
+    assert.equal(f.old.paused,!expected,label+" granted the wrong playback permission");
+    if (expected) assert.equal(f.timers.size,0,label+" leaked the guard");
+  }
+}
+function trackChange() {
+  for (const initiallyPaused of [false,true]) {
+    const f=waitFixture(initiallyPaused);
+    f.context.invalidateRuntimeRequests=()=>{};
+    f.context.loadTrack=()=>{};
+    vm.runInContext(productionFunction("switchTrack", "function resetForNewVideo")+
+      productionFunction("resetForNewVideo", "// 选轨"),f.context);
+    f.context.maybePauseForFirstTranslation(0);
+    f.context.switchTrack({url:"fixture"});
+    assert.equal(f.old.paused,initiallyPaused,"track switch stranded playback");
+    assert.equal(f.timers.size,0,"old track still has a guard");
+    f.state.clips=[{}]; f.context.maybePauseForFirstTranslation(0);
+    f.context.resetForNewVideo();
+    assert.equal(f.old.paused,initiallyPaused,"navigation stranded playback");
+    assert.equal(f.timers.size,0);
+  }
+}
+async function transcriptWheel() {
+  for (const trusted of [true,false]) {
+    let closed=0,opened=0,visible=false;
+    const listeners=new Map();
+    const button={click(){opened++;visible=true;}};
+    const panel={matches:()=>visible,querySelectorAll:()=>[{}],querySelector:q=>
+      q.includes("visibility-button") ? {click(){closed++;}} : {}};
+    const watch={getAttribute:()=>"same",querySelector:q=>q.includes("button") ? button : visible ? panel : null};
+    const document={querySelector:()=>({closest:()=>watch}),
+      addEventListener:(key,fn)=>listeners.set(key,fn),
+      removeEventListener:(key,fn)=>{if(listeners.get(key)===fn) listeners.delete(key);}};
+    const ctx=vm.createContext({document,state:{videoId:"same",tracks:[]},EXPANDED_PANEL:"panel",
+      currentPageVideoId:()=>"same", transcriptCues:()=>[{}],checkedTranscript:async v=>v,
+      setTimeout(fn){listeners.get("wheel")?.({isTrusted:trusted,target:{closest:()=>panel}});fn();}});
+    vm.runInContext(source.slice(source.indexOf("  async function recoverTranscript("),source.indexOf("  async function loadTrack(")),ctx);
+    await ctx.recoverTranscript({},()=>true,{});
+    assert.equal(opened,1); assert.equal(closed,trusted?0:1,"wheel takeover should keep the panel open");
+    assert.equal(listeners.size,0);
+  }
+}
 async function verify(only) {
   const cases = [["cache and inherited translations follow source timing and optional cuts", cachedCuts],
     ["previous speech resolves pronouns without changing output coverage", precedingSpeech],
     ["seek in source silence prioritizes upcoming clip", seekGap], ["readability preserves real source silence on fresh/cache/shared paths", preserveSilence],
     ["disable waiting removes guard and releases only owned playback", disableWaiting],
-    ["replacement waiting binds pause ownership to the actual video", replacementWaiting]];
+    ["replacement waiting binds pause ownership to the actual video", replacementWaiting],
+    ["trusted wheel takes ownership of transcript panel", transcriptWheel],
+    ["track switch and navigation release old wait ownership", trackChange],
+    ["playback intent belongs to trusted player gestures", playIntent]];
   let total = 0;
   for (const [name, run] of cases) {
     if (only && !name.includes(only)) continue;

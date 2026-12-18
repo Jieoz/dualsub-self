@@ -38,6 +38,44 @@
     } catch (e) {}
   });
 
+  // 面板文字直接从 DOM 取。仅在 MAIN 读取播放器选轨和各行跳转时间，
+  // 不跨世界发送整份站点对象，也不在这里打开/关闭 UI。
+  function transcriptTiming(videoId) {
+    var player = document.querySelector("#movie_player");
+    var watch = player?.closest("ytd-watch-flexy");
+    if (!watch || watch.getAttribute("video-id") !== videoId ||
+        player.getVideoData()?.video_id !== videoId) return null;
+    var selected = player.getOption?.("captions", "track");
+    if (!selected?.languageCode) return { failure: "no-selected-track" };
+    if (selected.translationLanguage) return { failure: "translated-track" };
+    var panel = watch.querySelector('ytd-engagement-panel-section-list-renderer[visibility="ENGAGEMENT_PANEL_VISIBILITY_EXPANDED"]');
+    if (!panel) return null;
+    var starts = [];
+    for (var section of panel.querySelectorAll("yt-item-section-renderer")) {
+      var count = section.querySelectorAll("transcript-segment-view-model").length;
+      if (!count) continue;
+      var items = section.data?.contents;
+      if (!Array.isArray(items) || items.length !== count || starts.length + count > 12000) return null;
+      for (var item of items) {
+        var endpoint = item.macroMarkersPanelItemViewModel?.onTap?.innertubeCommand?.watchEndpoint;
+        if (endpoint?.videoId !== videoId || !Number.isFinite(endpoint.startTimeSeconds)) return null;
+        starts.push(Math.round(endpoint.startTimeSeconds * 1000));
+      }
+    }
+    return { videoId: videoId, languageCode: selected.languageCode, kind: selected.kind || "", starts: starts };
+  }
+
+  window.addEventListener(CHANNEL_IN, function (ev) {
+    var d = ev.detail;
+    if (d?.sender !== "isolated") return;
+    if (d.subject !== "transcript-timing") return;
+    try {
+      send("transcript-timing", transcriptTiming(d.content?.videoId));
+    } catch (e) {
+      console.warn("[dualsub] 无法读取文字稿时间");
+    }
+  });
+
   /* ---------------- 轨道抓取 ---------------- */
 
   var lastSignature = ""; // 上次推送的轨道签名，避免重复推送

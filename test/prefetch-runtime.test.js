@@ -167,6 +167,20 @@ cases.push(["access denial does not keep a failed clip timer alive",async()=>{
   ctx.ensureRetryScheduler(); ctx.retryTick(); await flush();
   assert.equal(timers.size,0); assert.deepEqual(sent,[]);
 }]);
+cases.push(["cold landing uses the first-screen path only for the two waiting clips",async()=>{
+  const {ctx,state,seek}=fixture(), modes=[];
+  state.waitGateClipIdx=15; state.waitPausedAt=1; state.firstClipReady=false;
+  ctx.config.waitForFirstTranslation=true;
+  const translate=ctx.Core.translateContextBlock;
+  ctx.Core.translateContextBlock=opts=>{
+    modes.push([opts.cues[0].index,opts.bypassBoundary]); return translate(opts);
+  };
+  seek(15); await flush();
+  assert.deepEqual(modes.slice(0,3),[[15,true],[16,true],[17,false]]);
+  state.firstClipReady=true; state.waitPausedAt=null;
+  seek(3); await flush();
+  assert.deepEqual(modes.find(([i])=>i===3),[3,false]);
+}]);
 async function verify(filter) {
   let passed=0;
   for (const [name,run] of cases) {
