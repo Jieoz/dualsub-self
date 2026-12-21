@@ -1892,11 +1892,13 @@ test("finalizeSentenceScreens：直翻屏也必须过合并/借静音/桥接收�
   // 2026-10-04 集成缺口：runtime 直翻路径此前绕过 materialize 收尾管线，
   // 桥接/借静音对新鲜翻译不生效。本测试锁住「所有上屏路径同一收尾」。
   const mkP = (s, e, t) => ({ content: t, start: s, end: e });
-  const pieces = [mkP(0, 2000, "one"), mkP(2100, 4000, "two"), mkP(4100, 6000, "three")];
+  // 夹具用正常长度的屏：单字/两三字屏现在会被孤屏合并并掉（见孤屏合并测试），
+  // 本测试测的是管线接通，不是孤屏形态。
+  const pieces = [mkP(0, 2000, "the first part here"), mkP(2100, 4000, "the second part here"), mkP(4100, 6000, "the third part here")];
   const screens = [
-    { from: 0, to: 0, text: "第一屏" },
-    { from: 1, to: 1, text: "第二" },
-    { from: 2, to: 2, text: "第三" },
+    { from: 0, to: 0, text: "这是第一部分" },
+    { from: 1, to: 1, text: "这是第二部分" },
+    { from: 2, to: 2, text: "这是第三部分" },
   ];
   const out = Core.finalizeSentenceScreens(screens, pieces);
   assert.ok(out.length >= 3, "三屏都在");
@@ -1950,6 +1952,135 @@ test("读不完的屏必须合并相邻屏借时间，且不碰 startMs / 不越
     mk("b0", 0, 5000, "短句"), mk("b0", 5000, 10000, "另一短句"),
   ], { maxVisualWidth: 48 });
   assert.strictEqual(fine.length, 2, "时间足够时必须原样保留模型断点");
+});
+
+test("孤屏合并：单字残片并入相邻屏，完整短句与长停顿不误合并", async () => {
+  // 2026-12-21 实机采样（INZybkX8tLI 1:05–5:07）：4 分钟 10 条单字孤屏。
+  const mk = (s, e, orig, t, extra) => Object.assign(
+    { pauseGroupId: 0, originalText: orig, translation: t, startMs: s, endMs: e }, extra || {});
+  // 句尾孤词 worked.（带句号）：与前屏同句，必须并入前屏
+  const tail = Core.mergeOrphanUnits([
+    mk(0, 2000, "and it actually", "而且它真的"),
+    mk(2000, 2600, "worked.", "工作了"),
+    mk(2600, 5000, "better than expected", "比预想的还好"),
+  ], { maxVisualWidth: 48 });
+  assert.strictEqual(tail.length, 2, "句尾孤词应并入前屏");
+  assert.match(tail[0].originalText, /worked\./);
+  assert.strictEqual(tail[0].endMs, 2600, "合并 end 取孤屏 end，不越过");
+  assert.strictEqual(tail[0].startMs, 0, "合并 start 取前屏，不前推");
+  // 句中孤词 circuits：并入前屏
+  const mid = Core.mergeOrphanUnits([
+    mk(0, 2000, "most home", "大多数家庭"),
+    mk(2000, 2500, "circuits", "电路"),
+    mk(2500, 5000, "are limited to 120 volts", "都限制在120伏"),
+  ], { maxVisualWidth: 48 });
+  assert.strictEqual(mid.length, 2, "句中孤词应并入前屏");
+  assert.match(mid[0].translation, /电路/);
+  assert.strictEqual(mid[0].translation, "大多数家庭电路");
+  const pair = [mk(0, 2000, "the power supply", "电源供应系统"), mk(2000, 3500, "at full load", "ATX 3.1 PSU")];
+  assert.equal(Core.mergeOrphanUnits(pair).length, 2, "不能按零汉字吞掉型号");
+  const a = mk(0, 2000, "the kettle needs", "水壶需要"), b = mk(2000, 2400, "power", "电力");
+  for (const before of [{translation:""},{endMs:1100},{tokenEnd:2},{sentenceEnd:true}]) {
+    const inputs = [{...a,...before}, {...b,tokenStart:3}];
+    assert.equal(Core.mergeOrphanUnits(inputs).length, 2);
+  }
+  assert.equal(Core.mergeOrphanUnits([a,b],{maxVisualWidth:10}).length,2);
+  assert.equal(Core.mergeOrphanUnits([mk(0,2000,"turn on the", "打开电热"),mk(2000,2300,"kettle", "水壶")])[0].translation,"打开电热水壶");
+  // 两词残片 of power（译文 3 汉字）：并入前屏
+  const frag = Core.mergeOrphanUnits([
+    mk(0, 2000, "a huge amount", "大量的"),
+    mk(2000, 2600, "of power", "的力量"),
+    mk(2600, 5000, "going into the battery", "进入电池"),
+  ], { maxVisualWidth: 48 });
+  assert.strictEqual(frag.length, 2, "两词残片应并入前屏");
+  // 屏首孤词（前无屏）：并入后屏
+  const head = Core.mergeOrphanUnits([
+    mk(0, 500, "charging", "充电"),
+    mk(500, 3000, "an electric car at home", "在家给电动车充电"),
+  ], { maxVisualWidth: 48 });
+  assert.strictEqual(head.length, 1, "屏首孤词应并入后屏");
+  assert.strictEqual(head[0].startMs, 0);
+  // 正常完整短句 No.：两侧都是句末，不误合并
+  const short = Core.mergeOrphanUnits([
+    mk(0, 2000, "Do you want to see inside?", "你想看里面吗"),
+    mk(2100, 2800, "No.", "没有"),
+    mk(2900, 5000, "I will not show that.", "我不会展示那个"),
+  ], { maxVisualWidth: 48 });
+  assert.strictEqual(short.length, 3, "完整短句不得被并进相邻句");
+  // 跨长停顿：孤词在停顿另一侧，不合并
+  const paused = Core.mergeOrphanUnits([
+    mk(0, 2000, "that is the end of it", "就到这里"),
+    mk(3000, 3400, "degrees", "度", { pauseGroupId: 1 }),
+  ], { maxVisualWidth: 48, pauses: [[2000, 3000]] });
+  assert.strictEqual(paused.length, 2, "不得跨长停顿合并孤屏");
+  // 宽度放宽到 56：前屏 25 字（宽 50）+ 孤词仍可并；超过 56 则不并
+  const wideOk = Core.mergeOrphanUnits([
+    mk(0, 4000, "a very long explanation of the whole setup here", "一二三四五六七八九十一二三四五六七八九十一二三四五"),
+    mk(4000, 4500, "boil", "沸腾"),
+  ], { maxVisualWidth: 48 });
+  assert.strictEqual(wideOk.length, 1, "合并后宽 ≤56 应放行（默认上限 48）");
+  const wideNo = Core.mergeOrphanUnits([
+    mk(0, 4000, "a very long explanation of the whole setup here", "一二三四五六七八九十一二三四五六七八九十一二三四五六七"),
+    mk(4000, 4500, "boil", "沸腾"),
+  ], { maxVisualWidth: 48 });
+  assert.strictEqual(wideNo.length, 2, "合并后宽 >56 不得硬并");
+  // 时长 <600ms 的屏即使词数不少也并（读不完的极端形态）
+  const brief = Core.mergeOrphanUnits([
+    mk(0, 3000, "the kettle takes about", "水壶大约需要"),
+    mk(3000, 3400, "two minutes or so", "两分钟左右"),
+    mk(3400, 6000, "to boil a litre of water", "烧开一升水"),
+  ], { maxVisualWidth: 48 });
+  assert.strictEqual(brief.length, 2, "<600ms 屏应并入相邻屏");
+  // 管线集成：两条上屏路径都必须调用 mergeOrphanUnits
+  const core = fs.readFileSync(path.join(__dirname, "..", "core.js"), "utf8");
+  assert.strictEqual((core.match(/mergeOrphanUnits\(units, \{/g) || []).length, 2,
+    "materialize 与 finalize 两条管线都必须接孤屏合并");
+  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v26", "旧缓存孤屏必须失效");
+});
+
+test("整句协议：单 piece 孤屏首轮带原因重试，完整短句豁免", async () => {
+  const pieces = [
+    { content: "and it actually", start: 0, end: 2000, tokenStart: 0, tokenEnd: 3, semanticGroupId: "sg0" },
+    { content: "worked.", start: 2000, end: 2600, tokenStart: 3, tokenEnd: 4, semanticGroupId: "sg0" },
+    { content: "better than I expected.", start: 2600, end: 5000, tokenStart: 4, tokenEnd: 8, semanticGroupId: "sg1" },
+  ];
+  const orphan = { screens: [
+    { from: "u0", to: "u0", text: "而且它真的" },
+    { from: "u1", to: "u1", text: "工作了" },
+    { from: "u2", to: "u2", text: "比我预想的还好" } ] };
+  const merged = { screens: [
+    { from: "u0", to: "u1", text: "而且它真的奏效了" },
+    { from: "u2", to: "u2", text: "比我预想的还好" } ] };
+  const run = async (replies, pcs) => {
+    const sys = [];
+    const out = await Core.translateSentenceScreens({ pieces: pcs, apiBaseUrl: "http://mock/v1", apiKey: "k", apiModel: "m", maxVisualWidth: 48,
+      fetchImpl: async (_u, req) => { sys.push(JSON.parse(req.body)); const c = JSON.stringify(replies[sys.length - 1]);
+        return { ok: true, json: async () => ({ choices: [{ message: { content: c } }] }) }; } });
+    return { out, sys };
+  };
+  let r = await run([orphan, merged], pieces);
+  assert.strictEqual(r.sys.length, 2, "孤屏必须触发一次重试");
+  assert.match(JSON.stringify(r.sys[1]), /残片/, "重试提示必须说明孤屏原因");
+  assert.strictEqual(r.out.length, 2);
+  // 末轮照收：模型坚持孤屏也不整 clip 回退（finalize 层再兜底合并）
+  r = await run([orphan, orphan], pieces);
+  assert.strictEqual(r.sys.length, 2);
+  assert.strictEqual(r.out.length, 3, "末轮孤屏照收，不整 clip 失败");
+  const locked = pieces.map(p=>({...p}));
+  locked[0].content = "a perfectly good explanation of why this particular";
+  r = await run([orphan, orphan], locked);
+  assert.equal(r.sys.length, 1, "maxTo 已禁止两侧合并时不应重试");
+  // 完整短句豁免：No. 两侧句末，首轮即收，不重试
+  const shortPieces = [
+    { content: "Do you want to see inside?", start: 0, end: 2000, tokenStart: 0, tokenEnd: 6, semanticGroupId: "sg0" },
+    { content: "No.", start: 2100, end: 2800, tokenStart: 6, tokenEnd: 7, semanticGroupId: "sg1" },
+    { content: "I will not show that.", start: 2900, end: 5000, tokenStart: 7, tokenEnd: 12, semanticGroupId: "sg2" },
+  ];
+  r = await run([{ screens: [
+    { from: "u0", to: "u0", text: "你想看里面吗" },
+    { from: "u1", to: "u1", text: "没有" },
+    { from: "u2", to: "u2", text: "我不会展示那个" } ] }], shortPieces);
+  assert.strictEqual(r.sys.length, 1, "完整短句不得触发孤屏重试");
 });
 
 test("整句协议：超宽屏/文字远多于语音的屏首轮带原因重试，末轮照收不整 clip 回退", async () => {
@@ -2117,11 +2248,21 @@ test("语义路径：缓存命中与网络路径走同一显示管线（合并�
     return seg;
   };
   const segs = [mkSeg(0, 0, 3, "我也说不好"), mkSeg(1, 3, timeline.tokens.length, "不过这并不重要")];
-  const units = Core.materializeReadableSemanticUnits(segs, cues, { requireIntegrity: true, maxVisualWidth: 48 });
-  assert.strictEqual(units.length, 1, "读不完的两屏必须在统一入口内合并");
+  const separate = Core.materializeReadableSemanticUnits(segs, cues, { requireIntegrity: true, maxVisualWidth: 48 });
+  assert.deepStrictEqual(separate.map(u=>[u.tokenStart,u.tokenEnd]), [[0,3],[3,timeline.tokens.length]], "阅读预算也不能撤销句末");
+  const continuous = [{start:20300,end:20700,content:"I don't know"}, {start:20700,end:21500,content:"whether it matters."}];
+  const tokens = Core.buildCanonicalTokenTimeline(continuous).tokens;
+  const joined = [mkSeg(0,0,3,"我也说不好"), mkSeg(1,3,tokens.length,"这到底重不重要")].map(seg => {
+    seg.sourceFingerprint = Core.buildCanonicalTokenTimeline(continuous).sourceFingerprint;
+    seg.sourceTextHash = Core.hashCacheIdentity(tokens.slice(seg.tokenStart,seg.tokenEnd).map(t=>t.text).join(" "));
+    seg.integrity = Core.semanticSegmentIntegrity(seg);
+    return seg;
+  });
+  const units = Core.materializeReadableSemanticUnits(joined, continuous, { requireIntegrity: true, maxVisualWidth: 48 });
+  assert.strictEqual(units.length, 1, "同句读不完的两屏必须在统一入口内合并");
   assert.strictEqual(units[0].startMs, 20300);
   assert.strictEqual(units[0].tokenStart, 0, "合并屏 token span 取并集");
-  assert.strictEqual(units[0].tokenEnd, timeline.tokens.length);
+  assert.strictEqual(units[0].tokenEnd, tokens.length);
   const iso = fs.readFileSync(path.join(__dirname, "..", "isolated.js"), "utf8");
   assert.ok(!/Core\.materializeSemanticTranslation\(cached/.test(iso), "缓存路径不得绕过显示管线直接物化");
 });
@@ -2252,7 +2393,7 @@ test("parseScreenCoverageResponse 结构缺口降级补空屏，不再连坐整�
 });
 
 test("提示词改变显示形态必须伴随缓存契约升版", () => {
-  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v25");
+  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v26");
   assert.ok(!/每屏译文以句号/.test(Core.DEFAULT_SYSTEM_PROMPT), "提示词不得同时要求写句号又禁止句号");
   // 2026-10-01 真轨：示例里把 "I could get my hands on" 写成「烧水的速度还比炉灶快得多」，
   // 等于教模型臆造；ds-40-r1001 出现「也就是在北美这边」「至于测试结果，稍后再看」。

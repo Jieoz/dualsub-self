@@ -3126,7 +3126,7 @@
   var SCREEN_PROTOCOL_PROMPT =
     "\n输入 sentences 按真实句末或长停顿分组，组间必须换屏。无标点的一组可能含多个话题。组内连续片段 piece 只提供可选切口，要通读整组。\n" +
     "做法：每句先整句译成通顺中文，再把这句中文切成字幕屏。每屏覆盖连续的若干 piece（from 到 to，可以只有一个，也可以合并多个），屏的切口只能落在 piece 之间。\n" +
-    "中文切口要在自然停顿处（逗号、分句之间），绝不能把一个词、专名或数字+单位劈到两屏；每屏不超过 maxChars 个汉字。先按意思分屏，再考虑字数。各自说清一件事的相邻片段要分屏，即使合起来放得下，也不要用句号、分号挤在一起。同一件事尽量说完，并列短项和共同结论尽量同屏。\n" +
+    "中文切口要在自然停顿处（逗号、分句之间），绝不能把一个词、专名或数字+单位劈到两屏；不要把只剩一两个词的残片单独发一屏（如句尾的 worked.、degrees），在 maxTo 允许时把它并进同句相邻屏；独立回答和语气完整的短句保留，不要为合并重复主语或单位；每屏不超过 maxChars 个汉字。先按意思分屏，再考虑字数。各自说清一件事的相邻片段要分屏，即使合起来放得下，也不要用句号、分号挤在一起。同一件事尽量说完，并列短项和共同结论尽量同屏。\n" +
     "shortCharHints 按组首 id 给出整组可读的建议字数。短句先结合前后文判断语气，再用自然口语精简。保留犹豫、转折和随口带过的语气，区分不确定、不知道和不理解。不要为省字改变原意，必要时可超出建议。\n" +
     "每屏只翻译 from 到 to 内的原文，语序只在本屏内调整。不可把后屏的条件、环境、动作或数值提前，也不能把本屏的信息推迟。原文跨屏未完时，译文可以自然地留作半句。原文句末标点（. ! ? 等）之后必须换屏，绝不跨句合并。\n" +
     "每屏单独读也必须忠实于原意：否定、条件、目的、比较不得被切到两屏，以致前后屏连读时意思变反或变弱；拆不开就压缩措辞放进一屏。屏尾不留逗号、顿号、冒号。\n" +
@@ -3286,6 +3286,23 @@
       return { originalText: joinRestoredWords(pieces.slice(s.from, s.to + 1).map(function (p) { return p.sourceText; })),
         translation: s.text, pauseAfter: pieces[s.to].pauseAfter };
     }));
+    // 两侧译文都到齐后再判断，避免要求模型跨问答、缺译或 maxTo 重试。
+    function canJoin(left, right) {
+      if (!left || !right || !left.text || !right.text || endsWithSentenceFinal(left.text)) return false;
+      var edge = pieces[left.to];
+      if (standaloneReply(left.text) || standaloneReply(right.text)) return false;
+      return !edge.endsSentence && !edge.pauseAfter && !(pieces[left.from].lastAllowed < right.to) &&
+        pieces[right.to].tokenEnd - pieces[left.from].tokenStart <= SEMANTIC_MAX_TOKENS &&
+        semanticDisplayWidth(joinRestoredWords([left.text, right.text])) <= Math.max(8, Math.floor(Number(opts.maxVisualWidth) || TRANSLATION_DISPLAY_MAX_WIDTH));
+    }
+    if (opts.strictSoft) out.forEach(function (s, i) {
+      var p = pieces[s.from];
+      if (s.from === s.to && p.tokenEnd - p.tokenStart <= 2 && shortFragmentText(s.text) &&
+          (canJoin(out[i - 1], s) || canJoin(s, out[i + 1]))) {
+        throw new Error("screen coverage soft: 第 " + (i + 1) + " 屏「" + s.text + "」只覆盖残片原文「" +
+          p.sourceText + "」，请遵守 maxTo，并入允许的同句相邻屏（扩大相邻屏的 from/to）");
+      }
+    });
     return out;
   }
 
@@ -3544,7 +3561,8 @@
   // v16: 提示词要求每屏中文本地闭合；语义路径接可读性合并，合并处补逗号。
   // v23: true-source sentence grouping changed; invalidate old fragmented translations.
   // v24: 原始切口、停顿分组、短句阅读预算与词组补切。
-  var BLOCK_CONTRACT_VERSION = "block-v25";
+  // v26: 残词分屏提示和软校验改变了翻译输出。
+  var BLOCK_CONTRACT_VERSION = "block-v26";
 
   var BLOCK_SEGMENT_MAX_GAP_MS = 750;
   var BLOCK_MIN_DISPLAY_MS = 300;
@@ -3553,9 +3571,10 @@
   // 换算成每字最少显示毫秒数：1000/9 ≈ 111ms。此前代码里用过 180ms/字（5.5 字/秒）
   // 的自拟值，把合格的屏也算成读不完（实测同一批数据 17 屏 vs 4 屏），故以行业标准为准。
   var READING_MS_PER_CHAR = Math.ceil(1000 / 9);
-  // 句末标点 —— 断点强弱上与逗号同级（Jay：「一视同仁」），但它额外是**硬边界**：
-  // 一件事说完了，下一件不得挤进同一屏。装填时用它强制换屏。
-  var SENTENCE_FINAL_PUNCT = /[。！？!?….]\s*$/u;
+  // ASR 可能去掉回答后的逗号。「不 | 让他走」直接拼接会把意思反过来。
+  function standaloneReply(text) {
+    return /^(?:不|不是|没有|不行|是|是的|对|好|好的|嗯|好吧|当然|没错)[，,。.!！?？…]*$/u.test(collapseWhitespace(text || ""));
+  }
 
   /**
    * 为保住词组允许的极小超宽（半角单位）—— 单一权威常量。
@@ -3642,7 +3661,7 @@
         srcEnd: segment.tokenEnd,
         semanticGroupId: "sg" + index,
         displayOverflow: overflow,
-        sentenceEnd: span[span.length - 1].sentenceEnd === true,
+        sentenceEnd: span[span.length - 1].sentenceEnd === true || endsWithSentenceFinal(segment.translation),
       };
       cursor = segment.tokenEnd;
       return unit;
@@ -3702,7 +3721,7 @@
     // 桥接只处理借完静音后仍剩下的句间短缝（语义重组的屏界 ≠ 源 cue 界）。
     return enforceDisplayMonotonicity(
       bridgeDisplayGaps(
-        extendIntoSilence(mergeUnreadableUnits(units, { maxVisualWidth: opts.maxVisualWidth, pauses: pauses }), pauses,
+        extendIntoSilence(mergeUnreadableUnits(mergeOrphanUnits(units, { maxVisualWidth: opts.maxVisualWidth, pauses: pauses }), { maxVisualWidth: opts.maxVisualWidth, pauses: pauses }), pauses,
           { blockEndMs: Number(lastCue && lastCue.end) || 0 }),
         { blockEndMs: Number(lastCue && lastCue.end) || 0, pauses: pauses }),
       Math.max(1, Math.floor(Number(opts.minDisplayMs) || BLOCK_MIN_DISPLAY_MS)));
@@ -3728,6 +3747,61 @@
       units[i].endMs = ceiling;
     }
     return units;
+  }
+
+  // 孤词与阅读预算两条规则共用硬边界，防止第二次合并越过第一次保留的切口。
+  function combineDisplayPair(a, b, opts, width, fragment) {
+    if (standaloneReply(a.translation) || standaloneReply(b.translation)) return null;
+    if (!collapseWhitespace(a.translation || "") || !collapseWhitespace(b.translation || "")) return null;
+    if ((a.pauseGroupId || 0) !== (b.pauseGroupId || 0) || b.startMs - a.endMs >= blockPauseThreshold(opts)) return null;
+    if ((opts.pauses || []).some(function (p) { return a.endMs < p[1] && b.startMs > p[0]; })) return null;
+    if (Number.isFinite(a.tokenEnd) && Number.isFinite(b.tokenStart) && a.tokenEnd !== b.tokenStart) return null;
+    if (Number.isFinite(a.srcEnd) && Number.isFinite(b.srcStart) && b.srcStart > a.srcEnd + 1) return null;
+    if (a.sentenceEnd || SENTENCE_FINAL_RE.test(collapseWhitespace(a.originalText || "")) ||
+        endsWithSentenceFinal(a.translation) || pressureScreenCuts([a, b]).size) return null;
+    var source = joinRestoredWords([a.originalText || "", b.originalText || ""]);
+    if (semanticDisplayWidth(source) > SOURCE_DISPLAY_MAX_WIDTH) return null;
+    // 词组切口不是分句停顿：「家庭|电路」「真的|奏效了」不能插逗号。
+    var text = fragment && !/[,，;；:：]$/u.test(a.originalText) && !/^(?:但是|不过|然而|所以|而且|否则|因此)/u.test(b.translation)
+      ? joinRestoredWords([a.translation, b.translation]) : joinDisplayScreens(a.translation, b.translation);
+    if (semanticDisplayWidth(text) > width) return null;
+    return {
+      blockSegmentId: a.blockSegmentId, pauseGroupId: a.pauseGroupId || 0,
+      srcStart: a.srcStart, srcEnd: b.srcEnd, tokenStart: a.tokenStart, tokenEnd: b.tokenEnd,
+      sentenceEnd: b.sentenceEnd, originalText: source, translation: text,
+      startMs: a.startMs, endMs: b.endMs,
+    };
+  }
+
+  function shortFragmentText(text) {
+    return /\p{Script=Han}/u.test(text) && semanticDisplayWidth(text) <= 6;
+  }
+
+  function mergeOrphanUnits(units, opts) {
+    opts = opts || {};
+    var width = Math.max(8, Math.floor(Number(opts.maxVisualWidth) || TRANSLATION_DISPLAY_MAX_WIDTH));
+    if (width === TRANSLATION_DISPLAY_MAX_WIDTH) width += 8;
+    function fragment(u) {
+      var words = collapseWhitespace(u.originalText || "").split(" ");
+      // 无空格的长日文等不是单词；型号和数字不能按「零汉字」判为短译文。
+      return (words.length === 1 && /^[\p{Script=Latin}’'\-]+[.!?,;:]?$/u.test(words[0])) ||
+        (words.length <= 2 && shortFragmentText(u.translation));
+    }
+    function brief(u) {
+      var duration = u.endMs - u.startMs;
+      return duration >= 0 && duration < 600;
+    }
+    var out = [];
+    (units || []).forEach(function (u) {
+      var prev = out[out.length - 1];
+      var partial = prev && (fragment(prev) || fragment(u));
+      if (prev && (partial || brief(prev) || brief(u))) {
+        var merged = combineDisplayPair(prev, u, opts, width, partial);
+        if (merged) { out[out.length - 1] = merged; return; }
+      }
+      out.push(u);
+    });
+    return out;
   }
 
   /**
@@ -3770,36 +3844,8 @@
     function msPerReadChar(unit) {
       return (unit.endMs - unit.startMs) / Math.max(1, readMsNeeded(unit.translation) / msPerChar);
     }
-    // 两屏能否合成一屏：同一停顿组、原文前屏不是句末、译文前屏不是完整句、合并后不超宽。
-    // 原文句末判据与整句协议的硬约束同口径（SENTENCE_FINAL_RE），不把两句焊进一屏。
     function mergePair(a, b) {
-      if ((b.pauseGroupId || 0) !== (a.pauseGroupId || 0)) return null; // 不跨长停顿（真实静音边界）
-      // Canonical/cache units do not carry pauseGroupId. Consult the real source gaps too,
-      // otherwise merging a short screen with its neighbour consumes the whole silence.
-      if ((opts.pauses || []).some(function (pause) { return a.endMs < pause[1] && b.startMs > pause[0]; })) return null;
-      if (a.sentenceEnd || endsWithSentenceFinal(a.translation) || pressureScreenCuts([a, b]).size) return null;
-      // 原文前屏已是句末时，只允许并入同样完整的下一句（「I don't know. | Doesn't matter.」
-      // → 「我不知道，无所谓」），不许把上一句的尾巴和下一句的半句拼进一屏（ds-40-v18 第 18 屏）。
-      if (SENTENCE_FINAL_RE.test(collapseWhitespace(a.originalText || "")) &&
-        !SENTENCE_FINAL_RE.test(collapseWhitespace(b.originalText || ""))) return null;
-      if (semanticDisplayWidth(joinRestoredWords([a.originalText || "", b.originalText || ""])) > SOURCE_DISPLAY_MAX_WIDTH) return null;
-      var mergedText = joinDisplayScreens(a.translation, b.translation);
-      if (semanticDisplayWidth(mergedText) > maxWidth) return null;
-      return {
-        blockSegmentId: a.blockSegmentId,
-        pauseGroupId: a.pauseGroupId || 0,
-        srcStart: a.srcStart,
-        srcEnd: b.srcEnd,
-        // token span 取并集：coverage ledger 靠它验证「每个源词恰好覆盖一次」。
-        tokenStart: a.tokenStart,
-        tokenEnd: b.tokenEnd,
-        sentenceEnd: b.sentenceEnd,
-        // Source text is lossless; the translation-only joiner may insert Chinese commas.
-        originalText: joinRestoredWords([a.originalText, b.originalText]),
-        translation: mergedText,
-        startMs: a.startMs,   // 红线：出现时刻取前屏，绝不前推
-        endMs: b.endMs,       // 红线：结束取后屏，绝不越过它
-      };
+      return combineDisplayPair(a, b, opts, maxWidth, false);
     }
     var out = [];
     for (var i = 0; i < units.length; i++) {
@@ -3911,7 +3957,7 @@
     var blockEndMs = cues.length ? cues[cues.length - 1].end : 0;
     return enforceDisplayMonotonicity(
       bridgeDisplayGaps(
-        extendIntoSilence(mergeUnreadableUnits(units, { maxVisualWidth: opts.maxVisualWidth, pauses: pauses }), pauses, { blockEndMs: blockEndMs }),
+        extendIntoSilence(mergeUnreadableUnits(mergeOrphanUnits(units, { maxVisualWidth: opts.maxVisualWidth, pauses: pauses }), { maxVisualWidth: opts.maxVisualWidth, pauses: pauses }), pauses, { blockEndMs: blockEndMs }),
         { blockEndMs: blockEndMs, pauses: pauses }),
       Math.max(1, Math.floor(Number(opts.minDisplayMs) || BLOCK_MIN_DISPLAY_MS)));
   }
@@ -3919,7 +3965,7 @@
   function endsWithSentenceFinal(text) {
     var s = collapseWhitespace(String(text || ""));
     if (!s) return false;
-    return SENTENCE_FINAL_PUNCT.test(s.slice(-1));
+    return SENTENCE_FINAL_RE.test(s);
   }
 
   function joinDisplayScreens(a, b) {
@@ -3932,6 +3978,7 @@
     // 左屏以汉字/假名收尾且无标点时补一个中文逗号；其余情况沿用原拼接口径。
     // 百分号收尾同理（「长约16%」|「为什么？」全片真轨实测粘连）；裸数字不补，
     // 「1500」|「瓦」是数字+单位，补逗号反而拆开。
+    if (/\p{P}$/u.test(left) && !/[%％]$/u.test(left)) return joinRestoredWords([left, right]);
     if (/[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}%％]$/u.test(left) &&
         /^[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u.test(right)) return left + "，" + right;
     // 中日韩之间不加空格，拉丁字符之间加 —— 复用 joinRestoredWords 的既有口径。
@@ -5496,6 +5543,7 @@
     SOURCE_DISPLAY_MAX_WIDTH: SOURCE_DISPLAY_MAX_WIDTH,
     READING_MS_PER_CHAR: READING_MS_PER_CHAR,
     mergeUnreadableUnits: mergeUnreadableUnits,
+    mergeOrphanUnits: mergeOrphanUnits,
     joinDisplayScreens: joinDisplayScreens,
     extendIntoSilence: extendIntoSilence,
     longPauseRanges: longPauseRanges,
