@@ -2035,7 +2035,7 @@ test("孤屏合并：单字残片并入相邻屏，完整短句与长停顿不�
   const core = fs.readFileSync(path.join(__dirname, "..", "core.js"), "utf8");
   assert.strictEqual((core.match(/mergeOrphanUnits\(units, \{/g) || []).length, 2,
     "materialize 与 finalize 两条管线都必须接孤屏合并");
-  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v26", "旧缓存孤屏必须失效");
+  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v27", "旧缓存孤屏必须失效");
 });
 
 test("整句协议：单 piece 孤屏首轮带原因重试，完整短句豁免", async () => {
@@ -2081,6 +2081,30 @@ test("整句协议：单 piece 孤屏首轮带原因重试，完整短句豁免"
     { from: "u1", to: "u1", text: "没有" },
     { from: "u2", to: "u2", text: "我不会展示那个" } ] }], shortPieces);
   assert.strictEqual(r.sys.length, 1, "完整短句不得触发孤屏重试");
+});
+
+test("整句协议：覆盖多个词却只译出两个汉字时首轮带原因重试", async () => {
+  const pieces = [
+    { content: "they can shove three whole", start: 0, end: 2000, tokenStart: 0, tokenEnd: 5, semanticGroupId: "sg0" },
+    { content: "kilowatts of power", start: 2000, end: 4000, tokenStart: 5, tokenEnd: 9, semanticGroupId: "sg0" },
+    { content: "into their water boily things.", start: 4000, end: 7000, tokenStart: 9, tokenEnd: 14, semanticGroupId: "sg0" },
+  ];
+  const bad = { screens: [
+    { from: "u0", to: "u0", text: "他们能塞进整整" },
+    { from: "u1", to: "u1", text: "功率" },
+    { from: "u2", to: "u2", text: "到烧水壶里" } ] };
+  const good = { screens: [
+    { from: "u0", to: "u1", text: "他们能塞进整整3千瓦的电" },
+    { from: "u2", to: "u2", text: "到烧水壶里" } ] };
+  const sys = [];
+  const out = await Core.translateSentenceScreens({ pieces, apiBaseUrl: "http://mock/v1", apiKey: "k", apiModel: "m", maxVisualWidth: 48,
+    fetchImpl: async (_u, req) => { sys.push(JSON.parse(req.body)); const c = JSON.stringify(sys.length === 1 ? bad : good);
+      return { ok: true, json: async () => ({ choices: [{ message: { content: c } }] }) }; } });
+  assert.strictEqual(sys.length, 2, "两字残片必须触发一次重试");
+  assert.match(sys[0].messages[0].content, /分屏前先给每个 piece 想一句独立译文/, "prompt must require per-piece screen stitching");
+  assert.match(sys[1].messages[0].content, /像半个词组/, "重试提示必须说明两字残片原因");
+  assert.strictEqual(out.length, 2);
+  assert.strictEqual(out[0].to, 1);
 });
 
 test("整句协议：超宽屏/文字远多于语音的屏首轮带原因重试，末轮照收不整 clip 回退", async () => {
@@ -2393,7 +2417,7 @@ test("parseScreenCoverageResponse 结构缺口降级补空屏，不再连坐整�
 });
 
 test("提示词改变显示形态必须伴随缓存契约升版", () => {
-  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v26");
+  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v27");
   assert.ok(!/每屏译文以句号/.test(Core.DEFAULT_SYSTEM_PROMPT), "提示词不得同时要求写句号又禁止句号");
   // 2026-10-01 真轨：示例里把 "I could get my hands on" 写成「烧水的速度还比炉灶快得多」，
   // 等于教模型臆造；ds-40-r1001 出现「也就是在北美这边」「至于测试结果，稍后再看」。

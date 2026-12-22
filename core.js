@@ -3125,7 +3125,7 @@
   // 仍由它覆盖的 piece 的词级时间戳决定（startMs 红线不变）。
   var SCREEN_PROTOCOL_PROMPT =
     "\n输入 sentences 按真实句末或长停顿分组，组间必须换屏。无标点的一组可能含多个话题。组内连续片段 piece 只提供可选切口，要通读整组。\n" +
-    "做法：每句先整句译成通顺中文，再把这句中文切成字幕屏。每屏覆盖连续的若干 piece（from 到 to，可以只有一个，也可以合并多个），屏的切口只能落在 piece 之间。\n" +
+    "做法：先通读整句理解意思，再按每屏覆盖的若干 piece（from 到 to，可以只有一个，也可以合并多个）逐屏译出该范围内的内容；屏的切口只能落在 piece 之间。\n" +
     "中文切口要在自然停顿处（逗号、分句之间），绝不能把一个词、专名或数字+单位劈到两屏；不要把只剩一两个词的残片单独发一屏（如句尾的 worked.、degrees），在 maxTo 允许时把它并进同句相邻屏；独立回答和语气完整的短句保留，不要为合并重复主语或单位；每屏不超过 maxChars 个汉字。先按意思分屏，再考虑字数。各自说清一件事的相邻片段要分屏，即使合起来放得下，也不要用句号、分号挤在一起。同一件事尽量说完，并列短项和共同结论尽量同屏。\n" +
     "shortCharHints 按组首 id 给出整组可读的建议字数。短句先结合前后文判断语气，再用自然口语精简。保留犹豫、转折和随口带过的语气，区分不确定、不知道和不理解。不要为省字改变原意，必要时可超出建议。\n" +
     "每屏只翻译 from 到 to 内的原文，语序只在本屏内调整。不可把后屏的条件、环境、动作或数值提前，也不能把本屏的信息推迟。原文跨屏未完时，译文可以自然地留作半句。原文句末标点（. ! ? 等）之后必须换屏，绝不跨句合并。\n" +
@@ -3302,6 +3302,15 @@
         throw new Error("screen coverage soft: 第 " + (i + 1) + " 屏「" + s.text + "」只覆盖残片原文「" +
           p.sourceText + "」，请遵守 maxTo，并入允许的同句相邻屏（扩大相邻屏的 from/to）");
       }
+      // 覆盖多个词却只译出 1–2 个汉字（v26 真轨「功率」2 字屏）：多半是半个词组或切词错误。
+      // 首轮带原因重试；独立回答、句末短句和前面已判过的孤词不重复报。
+      var han = (String(s.text || "").match(/\p{Script=Han}/gu) || []).length;
+      if (s.from === s.to && p.tokenEnd - p.tokenStart >= 4 && han > 0 && han <= 2 &&
+          !endsWithSentenceFinal(s.text) && !standaloneReply(s.text)) {
+        throw new Error("screen coverage soft: 第 " + (i + 1) + " 屏「" + s.text + "」只剩 " + han +
+          " 个汉字，却覆盖了 " + (p.tokenEnd - p.tokenStart) + " 个词「" + p.sourceText +
+          "」，像半个词组；请并入同句相邻屏，或把切口挪到词组边界，让这屏独立读得通");
+      }
     });
     return out;
   }
@@ -3378,6 +3387,7 @@
       payload.previousSpeech = opts.previousSpeech;
       baseSys += "\npreviousSpeech 是前一段已显示的原文，仅用来判断话题、指代和语气，不能翻译或续写它。只翻译 sentences。指代不明时保留代词，别把举例当成主题。";
     }
+    baseSys += "\n分屏前先给每个 piece 想一句独立译文，再把相邻 piece 的译文按屏合并；每屏 text 只能是它覆盖的这些 piece 译文按顺序拼接的结果，不得跨 piece 重排整句中文：本屏的每个意思必须出自本屏覆盖的 piece，后一个 piece 的意思绝不能提前出现在前一屏。逐屏自检：若某屏译文里出现本屏 sourceCues 没有的词（更晚出现的动作、数字、地名），或同一意思在相邻两屏重复，就是屏位错配，必须改屏文，而不是改 from/to。";
     var userContent = JSON.stringify(payload);
     // 内核级自愈：lenient 降级（丢弃倒写/重叠屏、置空巨型屏）会在覆盖里留下「无译文
     // piece」——渲染层回退英文的局部洞（2026-10-04 真机 0.4.17：clip 48-78s 三处落洞）。
@@ -3562,7 +3572,8 @@
   // v23: true-source sentence grouping changed; invalidate old fragmented translations.
   // v24: 原始切口、停顿分组、短句阅读预算与词组补切。
   // v26: 残词分屏提示和软校验改变了翻译输出。
-  var BLOCK_CONTRACT_VERSION = "block-v26";
+  // v27: 分屏提示改为逐 piece 翻译并加入屏位自检；两字残片软校验。旧缓存重算。
+  var BLOCK_CONTRACT_VERSION = "block-v27";
 
   var BLOCK_SEGMENT_MAX_GAP_MS = 750;
   var BLOCK_MIN_DISPLAY_MS = 300;
