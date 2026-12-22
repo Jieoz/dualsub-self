@@ -22,7 +22,12 @@
 
 ## 安装（加载已解压的扩展程序）
 
-当前版本：**v0.11.20**。从 [GitHub Releases](https://github.com/Jieoz/dualsub-self/releases/tag/v0.11.20) 下载 `dualsub-v0.11.20.zip` 并解压。在 `chrome://extensions` 开启开发者模式，选择「加载已解压的扩展程序」。更新时覆盖原目录，点击扩展卡片上的「重新加载」，然后刷新视频页面。已有站点配置保留。
+当前版本：**v0.11.21**。从 [GitHub Releases](https://github.com/Jieoz/dualsub-self/releases/tag/v0.11.21) 下载 `dualsub-v0.11.21.zip` 并解压。在 `chrome://extensions` 开启开发者模式，选择「加载已解压的扩展程序」。更新时覆盖原目录，点击扩展卡片上的「重新加载」，然后刷新视频页面。已有站点配置保留。
+
+### v0.11.21 · 翻译提示词瘦身
+
+- 压缩通用翻译提示与分屏协议中重复和冗长的措辞，保留全部分屏、对齐、数量和语气规则；单次翻译请求的固定提示约减少 94 tokens（gpt-6-luna 路由实测）。
+- 缓存契约升到 `block-v28`，旧缓存失效；重看旧视频可能重新调用翻译 API。
 
 ### v0.11.20 · 翻译分屏对齐与超短译文修正
 
