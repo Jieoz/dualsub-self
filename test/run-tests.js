@@ -2035,7 +2035,7 @@ test("孤屏合并：单字残片并入相邻屏，完整短句与长停顿不�
   const core = fs.readFileSync(path.join(__dirname, "..", "core.js"), "utf8");
   assert.strictEqual((core.match(/mergeOrphanUnits\(units, \{/g) || []).length, 2,
     "materialize 与 finalize 两条管线都必须接孤屏合并");
-  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v27", "旧缓存孤屏必须失效");
+  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v28", "旧缓存孤屏必须失效");
 });
 
 test("整句协议：单 piece 孤屏首轮带原因重试，完整短句豁免", async () => {
@@ -2417,7 +2417,7 @@ test("parseScreenCoverageResponse 结构缺口降级补空屏，不再连坐整�
 });
 
 test("提示词改变显示形态必须伴随缓存契约升版", () => {
-  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v27");
+  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v28");
   assert.ok(!/每屏译文以句号/.test(Core.DEFAULT_SYSTEM_PROMPT), "提示词不得同时要求写句号又禁止句号");
   // 2026-10-01 真轨：示例里把 "I could get my hands on" 写成「烧水的速度还比炉灶快得多」，
   // 等于教模型臆造；ds-40-r1001 出现「也就是在北美这边」「至于测试结果，稍后再看」。

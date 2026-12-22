@@ -205,9 +205,9 @@ async function verify() {
     ["new grouping contract invalidates otherwise identical old translated cache keys", () => {
       const identity = { videoId: "fixture", trackCode: "en", apiModel: "fixture", sourceText: "same source", targetLang: "zh-Hans" };
       assert.notEqual(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v25" }));
-      assert.equal(Core.BLOCK_CONTRACT_VERSION, "block-v27");
+      assert.equal(Core.BLOCK_CONTRACT_VERSION, "block-v28");
       assert.notEqual(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v22" }));
-      assert.equal(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v27" }));
+      assert.equal(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v28" }));
     }],
     ["unknown coverage IDs remain rejected", () => {
       assert.throws(() => Core.parseScreenCoverageResponse(JSON.stringify({ screens: [{ from: "u0", to: "missing", text: "完整译文" }] }),
