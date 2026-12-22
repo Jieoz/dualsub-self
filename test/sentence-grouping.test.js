@@ -115,7 +115,7 @@ async function verify() {
         const screens = [];
         for (let i = 0; i < pieces.length; i++) {
           const list = first >= 0 && i === first && last > first;
-          screens.push({ from: pieces[i].id, to: pieces[list ? last : i].id, text: list ? "车漆、发动机、装饰，样样顶尖" : /0\.1\s*mm/.test(pieces[i].text) ? "偏差0.1毫米" : "字幕" + i });
+          screens.push({ from: pieces[i].id, to: pieces[list ? last : i].id, text: list ? "车漆、发动机、装饰，样样顶尖" : /0\.1\s*mm/.test(pieces[i].text) ? "偏差0.1毫米" : "第" + i + "段内容" });
           if (list) i = last;
         }
         return response({ screens });
@@ -205,9 +205,9 @@ async function verify() {
     ["new grouping contract invalidates otherwise identical old translated cache keys", () => {
       const identity = { videoId: "fixture", trackCode: "en", apiModel: "fixture", sourceText: "same source", targetLang: "zh-Hans" };
       assert.notEqual(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v25" }));
-      assert.equal(Core.BLOCK_CONTRACT_VERSION, "block-v26");
+      assert.equal(Core.BLOCK_CONTRACT_VERSION, "block-v27");
       assert.notEqual(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v22" }));
-      assert.equal(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v26" }));
+      assert.equal(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v27" }));
     }],
     ["unknown coverage IDs remain rejected", () => {
       assert.throws(() => Core.parseScreenCoverageResponse(JSON.stringify({ screens: [{ from: "u0", to: "missing", text: "完整译文" }] }),
