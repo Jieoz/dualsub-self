@@ -1,6 +1,7 @@
 "use strict";
 const assert = require("node:assert/strict");
 const Core = require(process.env.DUALSUB_GROUPING_CORE || "../core.js");
+const { planningCutIds } = require("./planning-wire.js");
 const options = { apiBaseUrl: "https://fixture.invalid/v1", apiModel: "fixture", apiKey: "fixture", maxVisualWidth: 48 };
 const response = output => ({ ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify(output) } }] }) });
 function retainedFirstSentence() {
@@ -170,7 +171,7 @@ async function verify() {
       let planning = 0, translated = 0, payload;
       const result = await Core.translateContextBlock({ ...options, cues: retainedFirstSentence(), fetchImpl: async (_url, req) => {
         const p = JSON.parse(JSON.parse(req.body).messages[1].content);
-        if (p.tokens) { planning++; assert.ok(p.groups.includes("g9")); return response({ semanticCutsAfter: ["g9"] }); }
+        if (p.tokens) { planning++; assert.ok(planningCutIds(p).includes("g9")); return response({ semanticCutsAfter: ["g9"] }); }
         translated++; payload = p;
         assert.equal(p.maxTo.u0, "u0");
         return response({ screens: [{ from: "u0", text: "看看一滴液体" }, {from:"u1",text:"撞上硬表面"}, {from:"u2",text:"在正常大气中"}] });
@@ -205,9 +206,10 @@ async function verify() {
     ["new grouping contract invalidates otherwise identical old translated cache keys", () => {
       const identity = { videoId: "fixture", trackCode: "en", apiModel: "fixture", sourceText: "same source", targetLang: "zh-Hans" };
       assert.notEqual(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v25" }));
-      assert.equal(Core.BLOCK_CONTRACT_VERSION, "block-v28");
+      assert.equal(Core.BLOCK_CONTRACT_VERSION, "block-v30");
+      assert.notEqual(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v28" }), "v28 fragments must not bypass the new checks");
       assert.notEqual(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v22" }));
-      assert.equal(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v28" }));
+      assert.equal(Core.makeCacheKey(identity), Core.makeCacheKey({ ...identity, contractVersion: "block-v30" }));
     }],
     ["unknown coverage IDs remain rejected", () => {
       assert.throws(() => Core.parseScreenCoverageResponse(JSON.stringify({ screens: [{ from: "u0", to: "missing", text: "完整译文" }] }),

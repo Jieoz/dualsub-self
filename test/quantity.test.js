@@ -1,6 +1,7 @@
 "use strict";
 const assert = require("node:assert/strict");
 const Core = require("../core.js");
+const { planningCutIds } = require("./planning-wire.js");
 const options = { apiBaseUrl: "https://fixture.invalid/v1", apiModel: "fixture", apiKey: "fixture", maxVisualWidth: 52 };
 const cuesOf = (...texts) => texts.map((content, i) => ({ content, start: i * 2000, end: i * 2000 + 2000 }));
 const screensOf = (...texts) => ({ screens: texts.map((text, i) => ({ from: "u" + i, to: "u" + i, text })) });
@@ -13,6 +14,32 @@ const pressure = ["At 2,500 millitorr,", "roughly 0.05 psi."];
 const good = ["气压为2500毫托", "约合0.05磅/平方英寸"];
 async function verify() {
   const cases = [];
+  cases.push(["a plural numeral is a digit, not elapsed time; require the right digit",()=>{
+    const phrase="these are recognizable as 3s";
+    for(const ok of ["都认得出是3","它们都是数字三"])assert.doesNotThrow(()=>parse([phrase],ok));
+    for(const bad of ["都认得出是4","它们都能认出","可以辨认为3秒"])assert.throws(()=>parse([phrase],bad),/quantity/);
+    for (const span of ["wait for 3s", "3 s remaining", "at 3s", "after 3 seconds", "recognizable after 3s"]) {
+      assert.throws(()=>parse([span],"数字3"),/quantity/);assert.doesNotThrow(()=>parse([span],"等三秒"));
+    }
+    assert.doesNotThrow(()=>parse([phrase,"wait 3s"],"可以认作3","等三秒"));
+  }]);
+  cases.push(["spoken electrical readings belong to the matching screen, not an adjacent screen", () => {
+    const span = ['they can shove three whole kilowatts of', 'power into their water boily things.'];
+    for (const z of ['他们能用四千瓦的功率', '他们能用三瓦的功率','他们能用3千瓦时的电量','他们可以用很大的功率']) {
+      assert.throws(() => parse(span,z,'灌进烧水壶里'),/quantity/);
+    }
+    assert.throws(() => parse(span,'他们用三千瓦的功率','烧水壶也有3千瓦'), /quantity/);
+    assert.throws(() => parse(['at three whole','kilowatts'], '功率为三','千瓦'),/quantity/);
+    for (const z of ['他们能提供整整3千瓦的电','他们能把整整三千瓦的功率','他们能把足足3 kW的功率']) {
+      assert.equal(parse(span,z,'灌进烧水壶里')[0].text,z);
+    }
+    assert.throws(()=>parse(['Five volts and two amps.'],'五伏三安'),/quantity/);
+    assert.equal(parse(['Five volts and two amps.'],'五伏两安')[0].text,'五伏两安');
+    // A suffix of a compound number must not be treated as an independent fact.
+    for (const [line,value] of [['twenty-three',23],['twenty three',23],['two point three',2.3],['one hundred and three',103]]) {
+      assert.doesNotThrow(()=>parse([line+' kilowatts'],'功率为'+value+'千瓦'));
+    }
+  }]);
   cases.push(["each screen owns its whole number and unit, even on the lenient final attempt", () => {
     for (const texts of [["降到低压", good[1]], ["气压为2500", good[1]], [good[0]], good.slice().reverse(),
       ["气压为2500 psi", "约合0.05毫托"], ["气压为12,500毫托", good[1]], [good[0], "约为0.051 psi"],
@@ -84,7 +111,7 @@ async function verify() {
       const result = await Core.translateContextBlock({ ...options, cues, bypassBoundary, fetchImpl: async (_, req) => {
         const p = JSON.parse(JSON.parse(req.body).messages[1].content);
         if (p.tokens) {
-          assert.ok(!p.groups.includes("g1") && !p.groups.includes("g4"));
+          assert.ok(!planningCutIds(p).includes("g1") && !planningCutIds(p).includes("g4"));
           return reply({ semanticCutsAfter: ["g2"] });
         }
         payloads.push(p.sentences.flat().map(piece => piece.text));

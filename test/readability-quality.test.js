@@ -1,6 +1,7 @@
 "use strict";
 const assert = require("node:assert/strict");
 const Core = require(process.env.DUALSUB_TEST_CORE || "../core.js");
+const { planningCutIds } = require("./planning-wire.js");
 
 async function verify() {
   const cases = [
@@ -66,7 +67,7 @@ async function verify() {
           if (payload.tokens) {
             planning++;
             // A deterministic local boundary fixture, not a genuine model result.
-            assert.ok(payload.groups.includes("g1"));
+            assert.ok(planningCutIds(payload).includes("g1"));
             output = { semanticCutsAfter: ["g1"] };
           } else {
             translation++;

@@ -124,7 +124,7 @@
     userPlayIntentAt: null,
     waitPauseHoldTimer: null,
     clipLatencyEwma: null, // 单 clip 翻译请求延迟 EWMA（recordClipLatency 采样）
-    apiUsage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, reasoningTokens: 0, requests: 0 },
+    apiUsage: createApiUsage(),
     cacheWriteSeq: 0,
     srtJob: null,
     // MAIN world 与页面同权，事件 sender 字符串不是认证。首次通过 URL/video/track
@@ -256,24 +256,66 @@
     return state.clipLatencyEwma != null ? state.clipLatencyEwma : CLIP_LATENCY_DEFAULT_MS;
   }
 
-  function recordApiUsage(usage) {
-    if (!usage || typeof usage !== "object") return;
-    var prompt = Number(usage.prompt_tokens != null ? usage.prompt_tokens : usage.input_tokens) || 0;
-    var completion = Number(usage.completion_tokens != null ? usage.completion_tokens : usage.output_tokens) || 0;
-    var total = Number(usage.total_tokens) || (prompt + completion);
+  function usageTotals() {
+    return { promptTokens: 0, completionTokens: 0, totalTokens: 0, reasoningTokens: 0,
+      requests: 0, knownRequests: 0, unknownRequests: 0,
+      reported: { promptTokens: 0, completionTokens: 0, totalTokens: 0, reasoningTokens: 0 }, cacheTokens: {} };
+  }
+
+  function createApiUsage() {
+    var usage = usageTotals();
+    usage.phases = {};
+    ["plan", "translation", "repair", "retry"].forEach(function (phase) {
+      usage.phases[phase] = usageTotals();
+    });
+    return usage;
+  }
+
+  function usageToken(value) {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  }
+
+  function recordApiUsage(usage, phase) {
+    usage = usage && typeof usage === "object" ? usage : {};
+    var prompt = usageToken(usage.prompt_tokens != null ? usage.prompt_tokens : usage.input_tokens);
+    var completion = usageToken(usage.completion_tokens != null ? usage.completion_tokens : usage.output_tokens);
+    var total = usageToken(usage.total_tokens);
+    if (total == null && prompt != null && completion != null) total = prompt + completion;
     var details = usage.completion_tokens_details || usage.output_tokens_details || {};
-    var reasoning = Number(details.reasoning_tokens) || 0;
-    state.apiUsage.promptTokens += prompt;
-    state.apiUsage.completionTokens += completion;
-    state.apiUsage.totalTokens += total;
-    state.apiUsage.reasoningTokens += reasoning;
-    state.apiUsage.requests++;
+    var reasoning = usageToken(details.reasoning_tokens);
+    var cacheFields = {};
+    // 按供应商原字段保留，不把不同口径的缓存 token 相加，也不把缺失补成零。
+    ["prompt_tokens_details.cached_tokens", "input_tokens_details.cached_tokens", "prompt_cache_hit_tokens",
+      "prompt_cache_miss_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
+      "cache_creation.ephemeral_5m_input_tokens", "cache_creation.ephemeral_1h_input_tokens"].forEach(function (field) {
+      var value = usage;
+      field.split(".").forEach(function (part) { value = value && typeof value === "object" ? value[part] : undefined; });
+      value = usageToken(value);
+      if (value != null) cacheFields[field] = value;
+    });
+    // 兼容旧 Core 的无阶段回调；新 Core 每个成功 HTTP 响应只回调一次。
+    if (["plan", "translation", "repair", "retry"].indexOf(phase) === -1) phase = "translation";
+    [state.apiUsage, state.apiUsage.phases[phase]].forEach(function (target) {
+      var fields = { promptTokens: prompt, completionTokens: completion, totalTokens: total, reasoningTokens: reasoning };
+      Object.keys(fields).forEach(function (field) {
+        if (fields[field] == null) return;
+        target[field] += fields[field];
+        target.reported[field]++;
+      });
+      target.requests++;
+      target[total == null ? "unknownRequests" : "knownRequests"]++;
+      Object.keys(cacheFields).forEach(function (field) {
+        var counter = target.cacheTokens[field] || (target.cacheTokens[field] = { tokens: 0, requests: 0 });
+        counter.tokens += cacheFields[field];
+        counter.requests++;
+      });
+    });
   }
 
   function commitPendingUsage(context, pendingUsage) {
+    var receipts = pendingUsage.splice(0); // 拒绝的回执也要丢弃，不能在重新启用后再结算。
     if (!isRuntimeRequestCurrent(context)) return false;
-    (pendingUsage || []).forEach(recordApiUsage);
-    pendingUsage.length = 0;
+    receipts.forEach(function (receipt) { recordApiUsage(receipt.usage, receipt.phase); });
     return true;
   }
 
@@ -308,8 +350,9 @@
   async function pruneEntryNamespace(prefix, maxEntries) {
     var all = await storageGet(null);
     var entries = Object.keys(all).filter(function (key) { return key.indexOf(prefix) === 0; }).map(function (key) {
-      return { key: key, t: Number(all[key] && all[key].t) || 0 };
-    }).sort(function (a, b) { return b.t - a.t; });
+      var entry = all[key] || {};
+      return { key: key, t: Number(entry.t) || 0, seq: Number(String(entry._writeMarker || "").split(":")[1]) || 0 };
+    }).sort(function (a, b) { return b.t - a.t || b.seq - a.seq; });
     var stale = entries.slice(Math.max(0, Number(maxEntries) || 0)).map(function (item) { return item.key; });
     if (!stale.length || !chrome.storage.local.remove) return;
     await new Promise(function (resolve) { try { chrome.storage.local.remove(stale, resolve); } catch (_) { resolve(); } });
@@ -320,7 +363,32 @@
     if (current[storageKey] && current[storageKey]._writeMarker === marker) await storageRemove([storageKey]);
   }
 
-  async function writeEntry(prefix, key, value, maxEntries, generation, isAccepted) {
+  function serializeCacheMutation(mutate) {
+    var task = state.cacheWriteChain.then(mutate);
+    state.cacheWriteChain = task.catch(function (err) { console.warn("[dualsub] cache mutation failed:", err); });
+    return task;
+  }
+
+  function scheduleEntryPrune(prefix, maxEntries) {
+    if (!state.entryPruneTimers) state.entryPruneTimers = {};
+    // Storage callbacks arrive on separate event-loop turns. Batch a short burst
+    // without continually postponing capacity enforcement under sustained writes.
+    if (state.entryPruneTimers[prefix] != null) return;
+    state.entryPruneTimers[prefix] = setTimeout(function () {
+      delete state.entryPruneTimers[prefix];
+      serializeCacheMutation(function () {
+        return pruneEntryNamespace(prefix, maxEntries);
+      });
+    }, 100);
+  }
+
+  function writeEntry(prefix, key, value, maxEntries, generation, isAccepted) {
+    return serializeCacheMutation(function () {
+      return writeEntryNow(prefix, key, value, maxEntries, generation, isAccepted);
+    });
+  }
+
+  async function writeEntryNow(prefix, key, value, maxEntries, generation, isAccepted) {
     if (generation != null && (generation !== state.requestGeneration || !config.enabled)) return false;
     if (isAccepted && !isAccepted()) return false;
     var storageKey = entryStorageKey(prefix, key);
@@ -331,7 +399,7 @@
       await removeEntryIfCurrentWrite(storageKey, marker);
       return false;
     }
-    pruneEntryNamespace(prefix, maxEntries).catch(function () {});
+    scheduleEntryPrune(prefix, maxEntries);
     return true;
   }
 
@@ -376,10 +444,6 @@
   }
 
   function readCacheEntry(key) { return readEntry(CACHE_ENTRY_PREFIX, key); }
-
-  function writeCache(key, payload, generation, isAccepted) {
-    return writeEntry(CACHE_ENTRY_PREFIX, key, payload, CACHE_MAX_ENTRIES, generation, isAccepted);
-  }
 
 
   var CHANNEL_OUT = "__dualsub_main_to_iso_9f47c2ae51d8__"; // 与 main.js 约定的出站通道
@@ -590,7 +654,7 @@
     return cues;
   }
 
-  async function recoverTranscript(track, current, recovery) {
+  async function recoverTranscript(track, current, recovery, retryAt) {
     var videoId = state.videoId;
     var watch = document.querySelector("#movie_player")?.closest("ytd-watch-flexy");
     if (!watch || watch.getAttribute("video-id") !== videoId || currentPageVideoId() !== videoId) return [];
@@ -599,7 +663,11 @@
     var owned = !panel;
     var button = watch.querySelector("ytd-video-description-transcript-section-renderer button");
     if (owned && (!button || button.disabled)) return [];
-    if (panel && !panel.querySelector("transcript-segment-view-model")) return [];
+    function isTranscript(node) {
+      return node.getAttribute?.("target-id") === "engagement-panel-searchable-transcript" ||
+        !!node.querySelector("transcript-segment-view-model");
+    }
+    if (panel && !isTranscript(panel)) return [];
     // 用户在面板上操作后立即交还控制权，用户本来就打开的面板也不收起。
     // 入口可能比轨道清单晚到。只有真正开始读面板以后才消耗这次恢复机会。
     recovery.started = true;
@@ -612,22 +680,45 @@
     document.addEventListener("wheel", onInput, { capture: true, passive: true });
     try {
       if (owned) button.click();
-      var previous = 0;
+      // 章节的 DOM 行数可能先稳定，MAIN 里的跳转数据、选轨和行文本稍后才就绪。
+      // 在原有预算内比较两份通过校验的快照，避免一次空读耗尽唯一的面板机会。
+      function snapshot() {
+        var rows = panel.querySelectorAll("transcript-segment-view-model");
+        return rows.length && rows.length <= 12000 ? transcriptCues(panel, track, videoId, rows) : [];
+      }
+      function sameCues(a, b) {
+        return a.length && a.length === b.length && a.every(function (cue, i) {
+          return cue.start === b[i].start && cue.end === b[i].end && cue.content === b[i].content;
+        });
+      }
+      function stillCurrent() {
+        return !touched && current() && currentPageVideoId() === videoId && watch.getAttribute("video-id") === videoId &&
+          document.querySelector("#movie_player")?.closest("ytd-watch-flexy") === watch;
+      }
+      var previous = [], rejected = [];
       for (var n = 0; n < 32; n++) {
         await new Promise(function (resolve) { setTimeout(resolve, 150); });
-        if (touched || !current() || currentPageVideoId() !== videoId || watch.getAttribute("video-id") !== videoId) return [];
+        if (!stillCurrent()) return [];
         var active = watch.querySelector(EXPANDED_PANEL);
         if (panel && panel !== active) return [];
         if (!active) continue;
         panel = active;
-        var rows = panel.querySelectorAll("transcript-segment-view-model");
-        if (!rows.length || rows.length > 12000) continue;
-        if (previous === rows.length) {
-          var cues = transcriptCues(panel, track, videoId, rows);
+        var cues = snapshot();
+        if (sameCues(cues, previous) && !sameCues(cues, rejected)) {
           var checked = await checkedTranscript(cues, track);
-          return !touched && current() && panel === watch.querySelector(EXPANDED_PANEL) ? checked : [];
+          if (!stillCurrent() || panel !== watch.querySelector(EXPANDED_PANEL)) return [];
+          // 语言识别是异步的，期间同一面板也可能切换语言或补齐章节。
+          if (checked.length && sameCues(cues, snapshot())) return checked;
+          // 同一份不可信文本不反复检测；等面板换成新的内容再验证。
+          if (!checked.length) rejected = cues;
+          previous = [];
+        } else {
+          previous = cues;
         }
-        previous = rows.length;
+        // 已有行却始终无法核对，或正文仍是被拒绝的那一份：到原轨重试点就交还。
+        // 空面板仍可加载；刚出现的有效快照要等下一轮复核。末次请求保留全部 32 轮。
+        if (retryAt != null && performance.now() >= retryAt &&
+            (sameCues(cues, rejected) || (!cues.length && panel.querySelector("transcript-segment-view-model")))) return [];
       }
       return [];
     } finally {
@@ -635,7 +726,7 @@
       document.removeEventListener("keydown", onInput, true);
       document.removeEventListener("wheel", onInput, true);
       if (owned && !touched && panel?.matches(EXPANDED_PANEL) && currentPageVideoId() === videoId &&
-          watch.getAttribute("video-id") === videoId && panel.querySelector("transcript-segment-view-model")) {
+          watch.getAttribute("video-id") === videoId && panel === watch.querySelector(EXPANDED_PANEL) && isTranscript(panel)) {
         panel.querySelector("#visibility-button button")?.click();
       }
     }
@@ -643,6 +734,7 @@
 
   async function loadTrack(track, attempt, recovery = {}) {
     var trackUrl = track && track.url;
+    var transcriptRetryAt;
     attempt = attempt || 0;
     function trackRequestCurrent(context) {
       return isRuntimeRequestCurrent(context) && !!state.activeTrack && state.activeTrack.url === trackUrl;
@@ -657,6 +749,8 @@
         return;
       }
       var delay = TRACK_RETRY_DELAYS_MS[attempt];
+      // 文字稿在空轨退避期间尝试，失败后只等剩余时间，不再叠加一整轮退避。
+      if (transcriptRetryAt != null) delay = Math.max(0, Math.ceil(transcriptRetryAt - performance.now()));
       console.warn("[dualsub] 字幕轨加载失败(" + reason + "),第 " + (attempt + 1) + " 次重试将在 " + delay + "ms 后");
       var epochAtSchedule = state.timelineEpoch;
       state.trackRetryTimer = setTimeout(function () {
@@ -686,7 +780,8 @@
       var cues = Core.cleanupCues(Core.parseSubtitleText(text));
       if (!cues.length && SITE.id === "youtube" && attempt >= 1 && !recovery.started && !text.trim()) {
         var expectedVideo = state.videoId;
-        var recovered = await recoverTranscript(track, function () { return trackRequestCurrent(requestContext); }, recovery);
+        if (attempt < TRACK_RETRY_DELAYS_MS.length) transcriptRetryAt = performance.now() + TRACK_RETRY_DELAYS_MS[attempt];
+        var recovered = await recoverTranscript(track, function () { return trackRequestCurrent(requestContext); }, recovery, transcriptRetryAt);
         if (!trackRequestCurrent(requestContext) || currentPageVideoId() !== expectedVideo) return;
         cues = Core.cleanupCues(recovered);
         if (cues.length) console.info("[dualsub] 使用 YouTube 文字稿，行数", cues.length);
@@ -800,25 +895,50 @@
     return clips.length - 1;
   }
 
+  // One acceptance rule for cache, playback and full-track progress: every source
+  // token belongs to exactly one non-empty translated display unit.
+  function isClipTranslationComplete(clip, units) {
+    if (!clip || !Array.isArray(units) || !units.length) return false;
+    var tokenCount = Core.buildCanonicalTokenTimeline(clip.cues || []).tokens.length;
+    var cursor = 0;
+    var valid = units.every(function (unit) {
+      if (!unit || !Number.isInteger(unit.tokenStart) || !Number.isInteger(unit.tokenEnd) ||
+          unit.tokenStart !== cursor || unit.tokenEnd <= cursor || unit.tokenEnd > tokenCount ||
+          !Number.isFinite(unit.startMs) || !Number.isFinite(unit.endMs) || unit.endMs <= unit.startMs ||
+          !String(unit.translation || "").trim()) return false;
+      cursor = unit.tokenEnd;
+      return true;
+    });
+    return valid && cursor === tokenCount;
+  }
+
+  function verifiedClipUnits(clip, cached, identity) {
+    if (!Array.isArray(cached.segments) || !cached.segments.length || cached.segments.some(function (segment) {
+      return !segment || !String(segment.translation || "").trim();
+    })) throw new Error("incomplete clip translation");
+    var units = Core.materializeReadableSemanticUnits(cached.segments, clip.cues, { requireIntegrity: true, maxVisualWidth: (identity || translationIdentitySnapshot()).maxLineChars });
+    if (!isClipTranslationComplete(clip, units)) throw new Error("incomplete clip translation coverage");
+    return units;
+  }
+
   async function readVerifiedClipCache(clip, segmentationMode, identity, generation) {
     var key = clipCacheKey(clip, segmentationMode, identity);
     var cached = await readCacheEntry(key);
     if (generation !== state.requestGeneration || !config.enabled) throw runtimeAbortError();
-    if (!cached || !Array.isArray(cached.segments)) return null;
+    if (!cached) return null;
     try {
       // 与网络路径同一条显示管线（物化→合并→借静音→去重叠），首播与重播显示一致。
-      var units = Core.materializeReadableSemanticUnits(cached.segments, clip.cues, { requireIntegrity: true, maxVisualWidth: translationIdentitySnapshot().maxLineChars });
+      var units = verifiedClipUnits(clip, cached, identity);
       return { key: key, cues: clip.cues, segments: cached.segments, units: units, fromCache: true };
     } catch (err) {
-      // 这条降级路径曾经是 `catch (_) {}`：缓存反序列化失败被完全静默，表现只是
-      // "缓存莫名其妙不命中、又发了一次请求"，而真实原因（契约不匹配 / 完整性校验
-      // 失败 / 源指纹漂移）一个字都不会出现。2026-08-23 的 CI block-cache 失败就是
-      // 这样：断言只能看到 starts.length===3，看不到为什么。降级本身是对的
-      // （坏缓存必须丢弃），但必须留下可观测证据。
       console.warn("[dualsub] 缓存物化失败，丢弃该条缓存并重新翻译:", err && err.message ? err.message : err);
-      try { await storageRemove([entryStorageKey(CACHE_ENTRY_PREFIX, key)]); } catch (removeErr) {
-        console.warn("[dualsub] 丢弃坏缓存失败:", removeErr && removeErr.message ? removeErr.message : removeErr);
-      }
+      // 和写入串行。若别的请求已修好本条，旧读回调不得误删新结果。
+      await serializeCacheMutation(async function () {
+        var current = await readCacheEntry(key);
+        if (current && JSON.stringify(current) === JSON.stringify(cached)) {
+          await storageRemove([entryStorageKey(CACHE_ENTRY_PREFIX, key)]);
+        }
+      });
       return null;
     }
   }
@@ -864,6 +984,13 @@
     var task = (async function () {
       var context = beginRuntimeRequest();
       var pendingUsage = [];
+      // Only this request owns its write; cancellation while queued or awaiting
+      // chrome.storage must be checked again inside the serialized mutation.
+      function writeCache(key, payload, generation) {
+        return writeEntry(CACHE_ENTRY_PREFIX, key, payload, CACHE_MAX_ENTRIES, generation, function () {
+          return isRuntimeRequestCurrent(context);
+        });
+      }
       var latencyStartMs = Date.now(); // gate 排队也计入延迟——预取深度关心的是「翻好这块要等多久」
       try {
         // Intent 先进入优先级 gate，再做异步 storage lookup。否则高优先级 seek 会在
@@ -871,6 +998,7 @@
         var payload = await ensureGate().run(async function () {
           if (!isRuntimeRequestCurrent(context)) throw runtimeAbortError();
           var cachedResult = await readVerifiedClipCache(clip, segmentationMode, identity, generation);
+          if (!isRuntimeRequestCurrent(context)) throw runtimeAbortError();
           if (cachedResult) return { cached: cachedResult };
           if (!identity.apiBaseUrl || !identity.apiModel) throw new Error("translation configuration missing");
           // 仅将紧邻原文作为指代参考，不参与本块时间和位置编号。
@@ -891,7 +1019,11 @@
             timeoutMs: Core.TRANSLATE_TIMEOUT_MS,
 
             fetchImpl: fetchTranslation,
-            onUsage: function (usage) { pendingUsage.push(usage); },
+            onUsage: function (usage, phase) {
+              pendingUsage.push({ usage: usage, phase: phase });
+              // 收到回执即结算，不依赖译文解析、完整性校验或缓存写入成功。
+              commitPendingUsage(context, pendingUsage);
+            },
             signal: context.controller ? context.controller.signal : undefined,
           }).catch(function (err) {
             if (Core.isAccessDenied(err) && isRuntimeRequestCurrent(context)) {
@@ -903,6 +1035,7 @@
           });
           return { translated: result };
         }, priority == null ? 20 : priority, clip.index);
+        if (!isRuntimeRequestCurrent(context) || generation !== state.requestGeneration) throw runtimeAbortError();
         if (payload.cached) return payload.cached;
         // 只采真实网络请求的延迟（缓存命中不算）；失败不采（重试的退避不是模型延迟）。
         recordClipLatency(Date.now() - latencyStartMs);
@@ -915,11 +1048,14 @@
           units: result && result.units ? result.units : [],
           fromCache: false,
         };
-        if (out.units.length) await writeCache(key, { segments: out.segments }, generation);
+        if (!isClipTranslationComplete(clip, out.units)) throw new Error("incomplete clip translation coverage");
+        out.units = verifiedClipUnits(clip, out, identity);
+        await writeCache(key, { segments: out.segments }, generation);
         if (!isRuntimeRequestCurrent(context) || generation !== state.requestGeneration) throw runtimeAbortError();
-        commitPendingUsage(context, pendingUsage);
         return out;
       } finally {
+        // 回执属于共享请求，不属于等待者或译文。覆盖校验失败也结算，由提交处拒绝旧代和取消。
+        commitPendingUsage(context, pendingUsage);
         endRuntimeRequest(context);
       }
     })();
@@ -1003,7 +1139,7 @@
     var inheritedCount = 0;
     for (var ni = 0; ni < nextClips.length; ni++) {
       var nfp = fingerprint(nextClips[ni]);
-      if (nfp && prevByFp[nfp]) {
+      if (nfp && isClipTranslationComplete(nextClips[ni], prevByFp[nfp])) {
         nextClipUnits[ni] = prevByFp[nfp];
         nextClipState[ni] = "done";
         inheritedCount++;
@@ -1326,6 +1462,7 @@
 
     var backoff = getBackoff(idx);
     if (!backoff.shouldTry()) return;
+    var inflight = state.clipInflight;
     state.clipInflight[idx] = true;
     try {
       state.clipState[idx] = "pending";
@@ -1374,9 +1511,9 @@
       backoff.fail(Date.now(), kind); // 429 退最久、timeout 次之，避免限流期反复冲击
       ensureRetryScheduler();
     } finally {
-      // 无论是否换代，inflight 都必须复位：它是「本次调用是否在跑」的互斥标记，不是世代状态。
-      // 旧代残留 true 会让 translateClip 开头的守卫永久拒绝该 clip（僵尸态的另一半）。
-      state.clipInflight[idx] = false;
+      // invalidateRuntimeRequests already releases old locks. Never clear a new
+      // generation's in-flight flag from an old asynchronous finally callback.
+      if (inflight === state.clipInflight) state.clipInflight[idx] = false;
       if (requestGeneration !== state.requestGeneration || timelineEpoch !== state.timelineEpoch || segmentationModeAtStart !== state.segmentationMode) return;
       if (state.clipState[idx] === "pending") {
         state.clipState[idx] = "error";
@@ -1398,9 +1535,7 @@
   function applyBlockUnits(idx, clip, key, units, opts) {
     opts = opts || {};
     var backoff = getBackoff(idx);
-    var valid = !!(units && units.length && units.every(function (unit) {
-      return unit && unit.endMs > unit.startMs && String(unit.translation || "").trim();
-    }));
+    var valid = isClipTranslationComplete(clip, units);
     if (valid) {
       state.clipUnits[idx] = units;
       state.clipState[idx] = "done";
@@ -1424,21 +1559,28 @@
       requestRender();
       ensureRetryScheduler();
     }
+    return valid;
   }
 
   function usageSnapshot() {
-    return Object.assign({}, state.apiUsage);
+    return JSON.parse(JSON.stringify(state.apiUsage));
   }
 
-  function usageDelta(start) {
-    var now = state.apiUsage;
-    return {
-      promptTokens: now.promptTokens - start.promptTokens,
-      completionTokens: now.completionTokens - start.completionTokens,
-      totalTokens: now.totalTokens - start.totalTokens,
-      reasoningTokens: now.reasoningTokens - start.reasoningTokens,
-      requests: now.requests - start.requests,
-    };
+  function usageDelta(start, now) {
+    start = start || {};
+    now = now || state.apiUsage;
+    var delta = {};
+    Object.keys(now).forEach(function (key) {
+      if (typeof now[key] === "number") delta[key] = now[key] - (start[key] || 0);
+      else if (key === "cacheTokens") {
+        delta[key] = {};
+        Object.keys(now[key]).forEach(function (field) {
+          var counter = usageDelta((start[key] || {})[field], now[key][field]);
+          if (counter.requests) delta[key][field] = counter;
+        });
+      } else delta[key] = usageDelta(start[key], now[key]);
+    });
+    return delta;
   }
 
   function fullSrtStatus() {
@@ -1470,7 +1612,9 @@
       job.waitingClip = null;
     }
     if (job.cancelRequested || job.generation !== state.requestGeneration || !config.enabled) throw runtimeAbortError();
-    applyBlockUnits(item.idx, clip, result.key, result.units, { skipCacheWrite: true, deferRender: true });
+    if (!applyBlockUnits(item.idx, clip, result.key, result.units, { skipCacheWrite: true, deferRender: true })) {
+      throw new Error("incomplete clip translation coverage");
+    }
     job.completedUnits += clip.cues.length;
     job.completedBatches++;
     rebuildRenderTimeline();
@@ -1485,13 +1629,13 @@
       for (var idx = 0; idx < state.clips.length; idx++) {
         if (job.cancelRequested || job.generation !== state.requestGeneration) throw runtimeAbortError();
         var clip = state.clips[idx];
-        if (state.clipState[idx] === "done" && state.clipUnits[idx]) {
+        if (state.clipState[idx] === "done" && isClipTranslationComplete(clip, state.clipUnits[idx])) {
           job.completedUnits += clip.cues.length;
           continue;
         }
         var cached = await readVerifiedClipCache(clip, mode, identity, job.generation);
-        if (cached) {
-          applyBlockUnits(idx, clip, cached.key, cached.units, { skipCacheWrite: true, deferRender: true });
+        if (job.cancelRequested || job.generation !== state.requestGeneration || !config.enabled) throw runtimeAbortError();
+        if (cached && applyBlockUnits(idx, clip, cached.key, cached.units, { skipCacheWrite: true, deferRender: true })) {
           job.completedUnits += clip.cues.length;
         } else {
           missing.push({ idx: idx, clip: clip, cues: clip.cues });
@@ -2115,25 +2259,27 @@
 
   function onSeeking() {
     state.seeking = true;
+    if (state.seekTimer != null) clearTimeout(state.seekTimer);
+    state.seekTimer = null;
     // v0.11.18：seek 开始立即清旧渲染，防暂停期间旧句与落点句交替闪现。
     lastRenderedKey = "";
     state.lastHitCueIdx = -1;
     if (typeof setRendererText === "function") setRendererText("", "", false);
-    if (state.seekTimer != null) clearTimeout(state.seekTimer);
   }
   function onSeeked() {
     if (state.seekTimer != null) clearTimeout(state.seekTimer);
-    // 停稳 SEEK_SETTLE_MS 后才认为 seek 结束，避免中间位置逐个触发翻译/预取
-    state.seekTimer = setTimeout(function () {
+    // 只防抖等待门和预取。seeked 已有落点时钟，已译屏不必等这个定时器。
+    var timer = state.seekTimer = setTimeout(function () {
+      if (state.seekTimer !== timer) return;
+      state.seekTimer = null;
       state.seeking = false;
-      state.lastHitCueIdx = -1; // 跳转后命中下标失效，下次走二分
-      lastRenderedKey = "";
       var ms = currentTimeMs();
       if (!state.firstClipReady && state.waitPausedAt != null) maybePauseForFirstTranslation(clipIdxAt(ms));
       prefetchAround(ms, true, true); // 仅目标块有一次跳过冷却的机会
       requestRender();
       syncLoops();
     }, SEEK_SETTLE_MS);
+    requestRender(); // 暂停时没有帧回调，也同步补刷落点
   }
 
   /** 强制下一帧重渲染（清缓存键），并在循环没跑时（暂停/隐藏）补刷一帧 */
@@ -2175,7 +2321,7 @@
       return;
     }
 
-    if (state.seeking) return; // 拖动中不渲染，停稳后统一刷
+    if (state.seeking && state.seekTimer == null) return; // 仍在拖动，尚未收到 seeked
     // 渲染器被播放器重建踢出 DOM（全屏/影院/SPA）→ 重挂（isConnected 是 O(1)）
     if (!state.renderer.isConnected) {
       ensureRenderer();
@@ -2184,7 +2330,11 @@
     var ms = currentTimeMs();
 
     // 二分 + 上次命中提示：在渲染时间轴(renderUnits)上查当前行，大多数相邻 tick O(1)
-    var unitIdx = Core.findCueIndexAt(state.renderUnits, ms, state.lastHitCueIdx);
+    var classes = state.renderer.parentElement?.classList;
+    var ad = classes && (classes.contains("ad-showing") || classes.contains("ad-interrupting"));
+    var unitIdx = ad ? -1 : Core.findCueIndexAt(state.renderUnits, ms, state.lastHitCueIdx);
+    // 防抖中只显示当前时钟命中的已译屏；越过屏尾进入冷区时也要清屏。
+    if (state.seeking && unitIdx !== -1 && !state.renderUnits[unitIdx].translation) unitIdx = -1;
 
     if (unitIdx === -1) {
       // 落在间隙/越界：仅当之前有字幕时才清一次（避免每 tick 重复写 DOM）。
@@ -2193,15 +2343,9 @@
       // 挂到 ct 走进首个 clip（实测 27s 的片头空窗，用户全程看「翻译中…」）。
       // 判据补上「DOM 里还挂着 pending 标记」就清。
       var pendingStuck = state.renderer && state.renderer.querySelector(".dualsub-pending");
-      if (state.lastHitCueIdx !== -1 || lastRenderedKey !== "" || pendingStuck) {
+      if (state.lastHitCueIdx !== -1 || lastRenderedKey !== "" || pendingStuck || state.renderer.dataset.unitId) {
         state.lastHitCueIdx = -1;
         setRendererText("", "", false);
-        if (state.renderer) {
-          delete state.renderer.dataset.unitId;
-          delete state.renderer.dataset.tokenStart;
-          delete state.renderer.dataset.tokenEnd;
-          delete state.renderer.dataset.sourceFingerprint;
-        }
         lastRenderedKey = "";
       }
       return;
@@ -2253,6 +2397,12 @@
   function setRendererText(orig, trans, pending, failed, capRetrying, retrying) {
     var r = state.renderer;
     if (!r) return;
+    if (!orig && !trans) {
+      delete r.dataset.unitId;
+      delete r.dataset.tokenStart;
+      delete r.dataset.tokenEnd;
+      delete r.dataset.sourceFingerprint;
+    }
     // 原文行
     r._orig.textContent = config.showOriginal ? orig || "" : "";
     r._orig.classList.toggle("dualsub-hidden", !config.showOriginal || !orig);
@@ -2349,7 +2499,7 @@
           !state.cues.length ? "正在读取源字幕" : !config.apiBaseUrl || !config.apiKey || !config.apiModel ? "请配置翻译 API" :
           state.waitPausedAt != null ? "正在等待首段译文" :
           state.clipState[clipIdxAt(currentTimeMs())] === "done" ? "双语字幕已就绪" : "后台补译中",
-        apiUsage: Object.assign({}, state.apiUsage),
+        apiUsage: Object.assign({}, usageSnapshot()),
       });
       return true;
     }
@@ -2507,6 +2657,8 @@
       });
       var allTranslated = realUnits.length > 0 && realUnits.every(function (u) {
         return String(u.translation || "").trim() !== "";
+      }) && state.clips.length > 0 && state.clips.every(function (clip, idx) {
+        return state.clipState[idx] === "done" && isClipTranslationComplete(clip, state.clipUnits[idx]);
       });
       sendResponse({
         ok: allTranslated,

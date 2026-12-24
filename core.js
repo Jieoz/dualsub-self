@@ -2359,11 +2359,11 @@
   }
 
   var DEFAULT_RESTORATION_PROMPT =
-    "你是多语言字幕语义边界规划器。源文可能是任意语言；sourceText 是完整连续原文，tokens 是按顺序切出的词（id 为位置标识），groups 是允许下刀的全部候选 id（与 groupWidths 一一对应，后者是该组视觉宽度）。\n" +
+    "你是多语言字幕语义边界规划器。源文可能是任意语言；sourceText 是完整连续原文，tokens 每项为 [原位置ID,原词,组宽]。组宽为数字（含 0）表示该词是可切组末；null 表示禁止切。\n" +
     "只决定应在哪些 token 之后结束一个字幕单元；不得回显、改写、添加、删除、合并、拆分或重排任何 token。\n" +
     "只判断完整句、完整分句或自然话语的含义在哪里结束。不得在条件与结果、否定范围、因果、转折、指代、短语、修饰关系、数字+单位、专名、URL、复合词或不可分割表达中间结束语义。\n" +
     "字幕一屏只能放下有限内容：请在保证每段语义自足的前提下尽量多切。一个单元通常不应超过约 14 个英文词；超过时，请在它内部找到同样能独立成句的分句边界（并列分句、从句边界、话题转折处）再切一刀，而不是留成一个长段。确实切不动才允许保留长段。\n" +
-    "只返回严格 JSON：{\"semanticCutsAfter\":[\"id\",...]}; 每个 id 必须取自 groups 且严格递增。不要返回其它字段、正文、Markdown 或解释。";
+    "只返回严格 JSON：{\"semanticCutsAfter\":[\"id\",...]}; 每个 id 必须来自组宽为数字的 token 且严格递增。不要返回其它字段、正文、Markdown 或解释。";
 
   // 语义字幕长度不能再用“英文词数”一把尺子量所有语言。这里按实际字符视觉负载
   // 计算 token 预算，不读取 languageCode，也没有逐语言分支：全宽东亚字符约占两个
@@ -2403,6 +2403,10 @@
   var QUANTITY_UNIT_RE = new RegExp("^(?:" + Array.from(QUANTITY_ALIASES.keys())
     .sort(function (a, b) { return b.length - a.length; }).join("|").replace(/ /g, "\\s+").replace(/\//g, "\\s*/\\s*") + ")(?!(?<=[a-z])[a-z0-9_])", "iu");
 
+  // 英语口述的电气读数也按原文偏移锁定。只认完整的简单数词，不能把
+  // twenty-three / point three / hundred and three 的尾词当成独立的 3。
+  var SPOKEN_DIGITS = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(" ");
+  var SPOKEN_ELECTRIC_RE = new RegExp("\\b(" + SPOKEN_DIGITS.join("|") + ")(?:\\s+whole)?[\\s-]+(kilowatt[ -]hours?|watt[ -]hours?|kilowatts?|watts?|volts?|amps?|amperes?)\\b", "gi");
   function measuredQuantities(text) {
     var out = [];
     var numbers = /(?<![a-z0-9_.+−-])(?<!\d[,:/])([+−-]?)(?:(?:\d{1,3}(?:[, ]\d{3})+|\d+)(?:\.\d+)?|\.\d+)/giu;
@@ -2417,15 +2421,26 @@
       if (m[1] === "-" || m[1] === "−") value = "-" + value;
       var name = unit[0].toLowerCase().replace(/\s*\/\s*/g, "/").replace(/\s+/g, " ");
       var end = numbers.lastIndex + suffix.length - tail.length + unit[0].length;
-      out.push({ key: value + ":" + QUANTITY_ALIASES.get(name), start: m.index, end: end, text: text.slice(m.index, end) });
+      // 英文数字复数与秒同形。只在明确指认字形的语境里按数字核对；3 s / 等待 3s 仍是时长。
+      var digit = /^\ds$/.test(text.slice(m.index, end)) &&
+        /\b(?:recogniz(?:e[ds]?|able)|classif(?:y|ied|iable)|identif(?:y|ied|iable)|read|label(?:led|ed)?)\s+(?:them\s+)?as\s+$/i.test(text.slice(0, m.index));
+      out.push({ key: value + ":" + (digit ? "digit" : QUANTITY_ALIASES.get(name)), start: m.index, end: end, text: text.slice(m.index, end) });
     }
-    return out;
+    SPOKEN_ELECTRIC_RE.lastIndex = 0;
+    while ((m = SPOKEN_ELECTRIC_RE.exec(text))) {
+      var head = text.slice(Math.max(0, m.index - 40), m.index);
+      if (/(?:\b(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|point|minus|negative)|\d)(?:\s+and)?[\s-]+$/i.test(head)) continue;
+      var unitName = m[2].toLowerCase().replace(/[- ]hours?$/, " hours");
+      out.push({ key: SPOKEN_DIGITS.indexOf(m[1].toLowerCase()) + ":" + QUANTITY_ALIASES.get(unitName),
+        start: m.index, end: SPOKEN_ELECTRIC_RE.lastIndex, text: m[0] });
+    }
+    return out.sort(function (a, b) { return a.start - b.start; });
   }
 
   // 返回禁止切开的边界（右侧元素的下标）。按原文重建后定位，可覆盖多词单位。
   function quantityCuts(texts) {
     var forbidden = new Set();
-    if (texts.length < 2 || !texts.some(function (t) { return /[0-9０-９]/.test(t); })) return forbidden;
+    if (texts.length < 2 || !texts.some(function (t) { return /[0-9０-９]|watt|volt|\bamp/i.test(t); })) return forbidden;
     var parts = texts.map(function (t) { return String(t || "").normalize("NFKC"); });
     var source = joinRestoredWords(parts);
     var facts = measuredQuantities(source);
@@ -2478,7 +2493,7 @@
       });
   }
 
-  function validateQuantityScreens(rows, pauseMs) {
+  function validateQuantityScreens(rows, pauseMs, pendingRepair) {
     var sources = rows.map(function (row) { return String(row.originalText || "").normalize("NFKC"); });
     quantityCuts(sources).forEach(function (cut) {
       var prev = rows[cut - 1];
@@ -2489,7 +2504,20 @@
     var keys = new Set(expected.flat().map(function (q) { return q.key; }));
     if (!keys.size) return;
     rows.forEach(function (row, i) {
-      var found = measuredQuantities(quantityTranslation(row.translation)).filter(function (q) { return keys.has(q.key); });
+      // Only the preliminary repair scan may defer a missing row. Keep its keys
+      // in the global set so a quantity moved to a neighboring row is rejected.
+      if (pendingRepair && !row.translation) return;
+      var normalized = quantityTranslation(row.translation);
+      var readings = measuredQuantities(normalized);
+      var found = readings.filter(function (q) { return keys.has(q.key); });
+      if (expected[i].some(function (q) { return q.key.endsWith(":digit"); })) {
+        for (var match of normalized.matchAll(/(?<![\d.])\d(?!\d|\.\d)/gu)) {
+          if (!readings.some(function (v) { return v.start <= match.index && match.index < v.end; })) {
+            var key = match[0] + ":digit";
+            if (keys.has(key)) found.push({ key: key, text: match[0] });
+          }
+        }
+      }
       expected[i].forEach(function (q) {
         var at = found.findIndex(function (v) { return v.key === q.key; });
         if (at < 0) throw new Error("screen coverage quantity: 第 " + (i + 1) + " 屏须完整保留 " + q.text + " 的数字和单位，不得挪到别屏");
@@ -2507,6 +2535,15 @@
     var value = token && token.tokenId != null ? token.tokenId : (token && token.id != null ? token.id : null);
     if (value == null || String(value) === "") throw new Error("semantic planning token id missing");
     return String(value);
+  }
+
+  // “this 3 are … / between 0 and 1 It's …”中的谓语、连接词、代词不是量词。
+  // 先保护识别出的单位；其余数字+名词（包括未知量词）仍是不可拆分组。
+  function startsClauseAfterNumber(word) {
+    // 功能词之外，独立数字后面的常见谓语也不能被当成它的量词一起锁死：
+    // 真机 "between 0 and 1 | represents how much" 里 g36（1 之后）曾因 "1 represents"
+    // 被合并成不可切组而连续 5 轮规划失败。名词复数（neurons、layers）不在此列。
+    return /^(?:is|are|was|were|has|have|had|does|do|did|will|would|can|could|and|or|but|so|because|then|when|where|while|which|that|who|as|for|from|to|of|in|on|with|by|at|if|than|represents?|means?|shows?|gives?|makes?|takes?|holds?|contains?|includes?|covers?|defines?|measures?|equals?|becomes?|remains?|appears?|seems?|works?|happens?|describes?|refers?|indicates?|points?|adds?|needs?|uses?|produces?|requires?|depends?|starts?|ends?|continues?|moves?|changes?|comes?|goes?|looks?|feels?|lives?|keeps?|puts?|sets?|cuts?|sees?|knows?|thinks?|tells?|calls?|asks?|runs?|turns?|lets?|says?|gets?|(?:it|you|we|they|he|she|i)(?:['’](?:m|d|s|re|ve|ll))?)$/i.test(word);
   }
 
   function semanticPlanningGroups(tokens) {
@@ -2550,6 +2587,7 @@
         previous.tokenEnd = Math.max(previous.tokenEnd, last + 1);
         previous.toId = semanticPlanningTokenId(list[previous.tokenEnd - 1]);
         previous.text = joinRestoredWords(texts.slice(previous.tokenStart, previous.tokenEnd));
+        previous.visualWidth = semanticDisplayWidth(previous.text);
         return;
       }
       groups.push({
@@ -2564,7 +2602,8 @@
     // Segmenter 只返回 word-like 段；确保任何未覆盖 canonical token 都仍有合法 cut owner。
     for (var ti = 0; ti < list.length; ti++) {
       var covered = groups.some(function (g) { return ti >= g.tokenStart && ti < g.tokenEnd; });
-      if (!covered) groups.push({ fromId: String(list[ti].tokenId), toId: String(list[ti].tokenId), text: texts[ti], tokenStart: ti, tokenEnd: ti + 1 });
+      if (!covered) groups.push({ fromId: semanticPlanningTokenId(list[ti]), toId: semanticPlanningTokenId(list[ti]),
+        text: texts[ti], visualWidth: semanticDisplayWidth(texts[ti]), tokenStart: ti, tokenEnd: ti + 1 });
     }
     groups.sort(function (a, b) { return a.tokenStart - b.tokenStart; });
     // 保留通用的数字+后续名词分组。已识别的多词单位还要保护到最后一个词。
@@ -2573,7 +2612,8 @@
     groups.forEach(function (group) {
       var previous = quantityGroups[quantityGroups.length - 1];
       if (previous && previous.tokenEnd === group.tokenStart &&
-          (locked.has(group.tokenStart) || /^[+-]?\d+(?:[.,]\d+)*$/u.test(previous.text))) {
+          (locked.has(group.tokenStart) || (/^[+-]?\d+(?:[.,]\d+)*$/u.test(previous.text) &&
+            !list[group.tokenStart - 1].sentenceEnd && !startsClauseAfterNumber(group.text)))) {
         previous.tokenEnd = group.tokenEnd;
         previous.toId = group.toId;
         previous.text = joinRestoredWords(texts.slice(previous.tokenStart, previous.tokenEnd));
@@ -2647,61 +2687,37 @@
       var range = ranges[ri];
       var chunk = tokens.slice(range.start, range.end);
       var planning = semanticPlanningGroups(chunk);
-      var ids = planning.groups.map(function (group) { return group.toId; });
-      // Payload 瘦身（token 优化的主战场）：旧 payload 把同一段原文写了三遍 ——
-      // sourceText 写一次、groups[].text 写一次、tokens[].text 再写一次，实测
-      // 91 词小 chunk 就有 8642 字符，其中 groups 占 5503、tokens 占 2507，
-      // 真正的原文 sourceText 只有 515。也就是 ~90% 的 prompt token 是纯冗余。
-      //
-      // 实测 groups 与 chunk tokens 严格 1:1（fromId===toId、tokenStart 递增 1），
-      // 所以 tokens 数组整体可删；text 只保留在 tokens 里让模型能把 ID 对回词，
-      // groups 只留切点候选 ID。
-      //
-      // ID 同时换成 chunk 内位序号（"g0".."gN"）：canonical tokenId 是
-      // "1qq44tvt8zhev:0" 这种 15 字符的溯源标识，对模型判断语义毫无信息量，
-      // 91 个就是 1.4KB 噪声。解析后再映射回真实 tokenId。
-      // groups 是权威切点集（连写文字会按 Intl.Segmenter 合并成 fromId!=toId 的
-      // 原子组，比裸 token 更粗）。旧 payload 同时发 groups{fromId,toId,text,
-      // visualWidth} 和 tokens{id,text} —— 同一批词写两遍，再加 sourceText 第三遍。
-      // 现在：groups 只留 {toId}（切点只看它），词面统一由 sourceText 承载；
-      // ID 用位序号 "g0".."gN" 取代 "1qq44tvt8zhev:0" 这类 15 字符溯源串。
-      // 两套编号必须共用一套：tokens 用 g{chunk 内下标}，groups 也必须是
-      // g{同一 token 下标} 的**结束**位置。此前 groups 用 g{tokenStart}、
-      // tokens 用 g{ti}，当连写文字把多个 token 合并成一个 group 时两套编号
-      // 长度不同（372 tokens vs 300 groups），模型按 groups 下标继续数下去
-      // 就会给出 g371 这种越界 id，整 chunk 判 invalid → clip 直接失败。
-      var idMap = {};
+      // 模型别名始终使用 canonical token 在本 chunk 的位置；只有组末能切。
+      var idMap = {}, widths = {};
       var planGroups = [];
-      // alias 必须落在 chunk 的 token 下标上（tokens 数组就是 chunk），
-      // 而 group.tokenStart/tokenEnd 是 semanticPlanningGroups 在**同一次
-      // 输入**上算出来的下标，两者同一坐标系。切点 = group 末 token 下标。
       planning.groups.forEach(function (group) {
-        var endIdx = group.tokenEnd != null ? group.tokenEnd - 1 : null;
-        if (endIdx == null || endIdx < 0 || endIdx >= chunk.length) return;
+        var endIdx = group.tokenEnd - 1;
         var alias = "g" + endIdx;
         idMap[alias] = group.toId;
+        widths[alias] = group.visualWidth;
         planGroups.push(alias);
       });
-      // 模型判断「在哪断句」需要看得到词面 + 视觉宽度（一屏放得下多少）。
-      // 压缩只砍重复：sourceText 保留（整句语流是语义判断的主依据）、tokens
-      // 保留词面、groups 只留切点 id（原先把 text/visualWidth 又写一遍是纯重复）。
-      // visualWidth 仍按 group 给一次，因为它是分组后的宽度、不等于词长之和。
-      var widthsSeq = [];
-      planning.groups.forEach(function (group) {
-        if (group.tokenEnd != null) widthsSeq.push(group.visualWidth);
-      });
+      var legacy = !!opts.systemPrompt && opts.systemPrompt !== DEFAULT_RESTORATION_PROMPT;
       var payload = {
         sourceText: planning.sourceText,
-        tokens: chunk.map(function (token, ti) { return { id: "g" + ti, text: String(token.text) }; }),
-        groups: planGroups,
-        groupWidths: widthsSeq,
+        tokens: chunk.map(function (token, ti) {
+          var alias = "g" + ti;
+          return legacy ? { id: alias, text: String(token.text) } :
+            [alias, String(token.text), Object.prototype.hasOwnProperty.call(widths, alias) ? widths[alias] : null];
+        }),
         preferredTokens: Math.max(1, Math.floor(Number(opts.preferredMaxWords) || 10)),
         maxTokens: Math.max(1, Math.floor(Number(opts.maxWords) || 12)),
         preferredVisualWidth: Math.max(12, Math.floor(Number(opts.preferredVisualWidth) || SOURCE_DISPLAY_PREFERRED_WIDTH)),
         maxVisualWidth: Math.max(12, Math.floor(Number(opts.maxVisualWidth) || SOURCE_DISPLAY_MAX_WIDTH)),
       };
+      // 用户自定义规划提示继续接收它原有的对象词表与平行切点/宽度字段。
+      if (legacy) {
+        payload.groups = planGroups;
+        payload.groupWidths = planGroups.map(function (alias) { return widths[alias]; });
+      }
       var request = JSON.stringify(payload);
       var plan = null;
+      var lastPlanError = "";
       var attempts = opts.attempts != null ? Math.max(1, Number(opts.attempts)) : 2;
       for (var attempt = 0; attempt < attempts; attempt++) {
         try {
@@ -2714,11 +2730,12 @@
             apiModel: opts.apiModel,
             temperature: opts.temperature,
             reasoningEffort: opts.reasoningEffort,
-            systemContent: prompt,
+            systemContent: attempt && !legacy ? prompt + "\n上次切点无效（" + lastPlanError.slice(0, 80) + "）。只能从这些编号按顺序选取，不重复：" + planGroups.join(",") : prompt,
             userContent: request,
             timeoutMs: opts.timeoutMs,
             fetchImpl: opts.fetchImpl,
             onUsage: opts.onUsage,
+            usagePhase: "plan",
             signal: opts.signal,
             });
           };
@@ -2729,6 +2746,7 @@
           // fail-soft-ok: retry invalid boundary data locally and report invalid plan after the final attempt.
           if (isAccessDenied(error) || (error && /translate aborted|translate timeout|translate network|translate HTTP/i.test(String(error.message || error)))) throw error;
           plan = null;
+          lastPlanError = String((error && error.message) || "");
         }
       }
       if (!plan) throw new Error("invalid boundary plan chunk " + ri);
@@ -2819,6 +2837,7 @@
               timeoutMs: opts.timeoutMs || TRANSLATE_TIMEOUT_MS,
               fetchImpl: opts.fetchImpl,
               onUsage: opts.onUsage,
+              usagePhase: "plan",
               signal: opts.signal,
             });
           };
@@ -2875,6 +2894,7 @@
           timeoutMs: opts.timeoutMs || TRANSLATE_TIMEOUT_MS,
           fetchImpl: opts.fetchImpl,
           onUsage: opts.onUsage,
+          usagePhase: "plan",
           signal: opts.signal,
         });
       };
@@ -3124,13 +3144,11 @@
   // 连续 piece，可以把多个 piece 合成一屏。中文切口因此落在中文自然停顿处，每屏的时间
   // 仍由它覆盖的 piece 的词级时间戳决定（startMs 红线不变）。
   var SCREEN_PROTOCOL_PROMPT =
-    "\n输入 sentences 按真实句末或长停顿分组，组间必须换屏；无标点的一组可含多个话题。组内 piece 只是可选切口，要通读整组。\n" +
-    "做法：先通读整句理解意思，再按每屏覆盖的若干 piece（from 到 to，可以只有一个，也可以合并多个）逐屏译出该范围内的内容；屏的切口只能落在 piece 之间。\n" +
-    "切口落在自然停顿处，绝不劈开一个词、专名或数字+单位；只剩一两个词的残片（如句尾 worked.、degrees）不单独发一屏，maxTo 允许时并入同句相邻屏；独立回答和语气完整的短句保留，不因合并重复主语或单位。先按意思分屏再看字数：各自说清一件事的相邻片段即使合得下也要分屏，别用句号、分号挤在一起；同一件事尽量说完，并列短项和共同结论同屏。每屏不超过 maxChars 个汉字。\n" +
-    "shortCharHints 按组首 id 给出整组建议字数；结合前后文用自然口语精简，保留犹豫、转折和随口带过的语气，区分不确定、不知道、不理解，别为省字改原意，必要时可超出建议。\n" +
-    "每屏只翻译 from 到 to 内的原文，语序只在本屏内调整。不可把后屏的条件、环境、动作或数值提前，也不能把本屏的信息推迟。原文跨屏未完时，译文可以自然地留作半句。原文句末标点（. ! ? 等）之后必须换屏，绝不跨句合并。\n" +
-    "每屏单独读也须忠实原意：否定、条件、目的、比较不得被切到两屏，拆不开就压缩放进一屏。屏尾不留逗号、顿号、冒号。\n" +
-    "协议硬约束：只返回 {\"screens\":[{\"from\":\"u0\",\"to\":\"u1\",\"text\":\"…\"}]}；各屏按顺序首尾相接、覆盖全部 piece 恰好一次，from/to 复制 piece id，不要其他字段。";
+    "\nsentences 按句末和长停顿分组，组间换屏，绝不跨句合并。无标点不等于同一话题。通读整组，分屏前先给每个 piece 想一句独立译文。\n" +
+    "仅在 piece 间自然换屏，不切词、专名或数字+单位。同一件事尽量说完，并列短项和共同结论同屏；各自独立的陈述、短答要分屏。残片能并则并，不能并就调整措辞，勿让一两个字单独成屏。\n" +
+    "每屏只译 from 到 to 的原文，按序拼接，仅在屏内调语序。动作、对象、数值不得提前、推迟或重复。否定、条件、目的、比较不得被切到两屏；原文未完可留半句，不能暂时说反。逐屏自检，错位改译文而非编号。\n" +
+    "每屏最多 maxChars 字，尾部无逗号、顿号或冒号。shortCharHints 按组首 id 建议整组字数，保留犹豫、转折和语气，区分不确定、不知道、不理解，宁超建议不丢原意。\n" +
+    '只返回 JSON {"screens":[{"from":"u0","text":"…"}]}，依次连续覆盖每个 id 恰好一次。from/to 照抄 id，单个 piece 省略 to；合并多个 piece 必须明确 to。';
 
   /**
    * 校验 {screens:[{from,to,text}]}：按 piece 顺序首尾相接、恰好覆盖一次。
@@ -3151,6 +3169,10 @@
     });
     var cursor = 0;
     var out = [];
+    function problem(from, to, hint, reason, pairOnly) {
+      if (!opts.issues) throw new Error(reason);
+      opts.issues.push({ from: from, to: to, hint: hint, reason: reason, pairOnly: !!pairOnly });
+    }
     // 先解析并按 from 排序：真机 v0.4.14（pid=26297）仍有 13 个 clip 死于 gap or overlap，
     // 模式是「特定 clip 两次尝试同样死法」——模型偶尔把屏幕分组乱序输出（先输出后半再
     // 输出前半）。排序归位后乱序不再致命；完全重复（span 已被覆盖）的屏丢弃；只有部分
@@ -3239,10 +3261,12 @@
         if (a && b && a.text === src && b.text === dst && a.key === b.key) verdict = { ok: true };
       }
       if (!verdict.ok) {
-        if (!opts.lenient) throw new Error("screen coverage invalid Chinese unit: " + verdict.reason);
+        if (!opts.lenient && !(opts.pendingRepair && verdict.reason === "empty")) {
+          throw new Error("screen coverage invalid Chinese unit: " + verdict.reason);
+        }
         text = "";
       }
-      // 软约束：首轮违规就带原因重试一次，末轮照收（整 clip 回退英文远比一屏偏宽/偏挤严重）。
+      // 首轮收集软问题的原始 piece 范围；纠正结果和拼回后的整块均须复验。
       //  - 超宽：模型没守 maxChars，后续合并/渲染都兜不住（全片真轨「你能找到的硬接线电磁炉，
       //    无论是独立式还是与烤箱相连的」26 字）。
       //  - 文字远多于覆盖的语音：语序调整把整句挂到一个极短 piece 上（全片真轨 "output" 0.3s
@@ -3250,25 +3274,36 @@
       if (opts.strictSoft && text) {
         var maxWidth = Math.max(8, Math.floor(Number(opts.maxVisualWidth) || TRANSLATION_DISPLAY_MAX_WIDTH));
         if (semanticDisplayWidth(text) > maxWidth) {
-          throw new Error("screen coverage soft: 第 " + (out.length + 1) + " 屏「" + text + "」超过 " + Math.floor(maxWidth / 2) + " 字，请在同一句内多切一屏");
+          problem(from, to, "超宽，超过 " + Math.floor(maxWidth / 2) + " 字，精简措辞", "screen coverage soft: 第 " + (out.length + 1) + " 屏「" + text + "」超过 " + Math.floor(maxWidth / 2) + " 字，请在同一句内多切一屏");
         }
         // 屏首「的」：中文切口落在定语和中心语之间（「我们的系统会限制大多数设备」|
         // 「的功率上限为1500瓦」，v21 真轨），后屏单独读不成话。「的确」「的士」除外。
         if (out.length && /^的(?![确士])/.test(text)) {
-          throw new Error("screen coverage soft: 第 " + (out.length + 1) + " 屏「" + text + "」以「的」开头，把定语和中心语劈到了两屏，请换切口或调整语序");
+          problem(from, to, "以「的」开头，调整语序", "screen coverage soft: 第 " + (out.length + 1) + " 屏「" + text + "」以「的」开头，把定语和中心语劈到了两屏，请换切口或调整语序");
         }
         // 相邻屏重复同一段话：模型把后屏内容提前塞进前屏又照写一遍（v21 抽样
         // 「但我知道整台设备总功率是8.8千瓦」|「整台设备总功率是8.8千瓦」）。v19 全片 465 屏里
         // 合法复用的最长公共子串是 5 字（「电热水壶却」类），阈值取 6。
         var prevText = out.length ? out[out.length - 1].text : "";
         var repeated = prevText ? longestCommonRun(prevText, text) : "";
-        if (repeated.length >= 6) {
-          throw new Error("screen coverage soft: 第 " + out.length + "、" + (out.length + 1) + " 屏重复了「" + repeated + "」，每段意思只能出现在它对应原文所在的那一屏");
+        // 原文所在句自己重复（"firing when you see this 3 … firing when you see this 3"）时，
+        // 忠实译文可能跨相邻两屏重复同一串中文。只有整句原文没有对应重复才按上面的口径判串话，
+        // 否则模型只能改写原文来避开检查（真机 16.5s 处连试 5 次）。
+        var sourceRepeated = false;
+        if (prevText && repeated.length >= 6) {
+          var sentenceStart = out.length ? out[out.length - 1].from : from;
+          while (sentenceStart > 0 && !pieces[sentenceStart - 1].endsSentence && !pieces[sentenceStart - 1].pauseAfter) sentenceStart--;
+          var sentenceEnd = to;
+          while (sentenceEnd + 1 < pieces.length && !pieces[sentenceEnd].endsSentence && !pieces[sentenceEnd].pauseAfter) sentenceEnd++;
+          sourceRepeated = sourceHasRepeatedPhrase(joinRestoredWords(pieces.slice(sentenceStart, sentenceEnd + 1).map(function (p) { return p.sourceText; })));
+        }
+        if (repeated.length >= 6 && !sourceRepeated) {
+          problem(out[out.length - 1].from, to, "相邻屏重复" + (/^\p{Script=Han}{6,12}$/u.test(repeated) ? "了「" + repeated + "」" : "") + "，按原文归位", "screen coverage soft: 第 " + out.length + "、" + (out.length + 1) + " 屏重复了「" + repeated + "」，每段意思只能出现在它对应原文所在的那一屏");
         }
         var haveMs = Number(pieces[to].endMs) - Number(pieces[from].startMs);
         var needMs = Math.ceil(semanticDisplayWidth(text) / 2) * READING_MS_PER_CHAR;
         if (haveMs > 0 && needMs > haveMs * 2.5 && needMs > haveMs + 800) {
-          throw new Error("screen coverage soft: 第 " + (out.length + 1) + " 屏「" + text + "」文字远多于它覆盖的原文「" +
+          problem(from, to, "文字远多于它覆盖的原文，精简并核对屏位", "screen coverage soft: 第 " + (out.length + 1) + " 屏「" + text + "」文字远多于它覆盖的原文「" +
             pieces.slice(from, to + 1).map(function (p) { return p.sourceText; }).join(" ") + "」，请把意思放回对应原文所在的屏");
         }
       }
@@ -3281,11 +3316,6 @@
       if (cursor > pieces.length) throw new Error("screen coverage tail missing");
       out.push({ from: cursor, to: pieces.length - 1, text: "", recovered: true });
     }
-    // 连 lenient 补出的空洞也要检查，让缺失的数量进入已有的两轮覆盖校验。
-    validateQuantityScreens(out.map(function (s) {
-      return { originalText: joinRestoredWords(pieces.slice(s.from, s.to + 1).map(function (p) { return p.sourceText; })),
-        translation: s.text, pauseAfter: pieces[s.to].pauseAfter };
-    }));
     // 两侧译文都到齐后再判断，避免要求模型跨问答、缺译或 maxTo 重试。
     function canJoin(left, right) {
       if (!left || !right || !left.text || !right.text || endsWithSentenceFinal(left.text)) return false;
@@ -3297,25 +3327,64 @@
     }
     if (opts.strictSoft) out.forEach(function (s, i) {
       var p = pieces[s.from];
-      if (s.from === s.to && p.tokenEnd - p.tokenStart <= 2 && shortFragmentText(s.text) &&
-          (canJoin(out[i - 1], s) || canJoin(s, out[i + 1]))) {
-        throw new Error("screen coverage soft: 第 " + (i + 1) + " 屏「" + s.text + "」只覆盖残片原文「" +
+      if (s.from !== s.to || !s.text || standaloneReply(s.text)) return;
+      var prev = out[i - 1], next = out[i + 1];
+      var sameSentence = prev && !pieces[prev.to].endsSentence && !pieces[prev.to].pauseAfter;
+      var fragment = quantityTranslation(s.text).replace(SENTENCE_FINAL_RE, "");
+      var reading = measuredQuantities(fragment)[0];
+      if (reading && reading.text === fragment) return;
+      if (p.tokenEnd - p.tokenStart <= 2 && shortFragmentText(s.text) && (canJoin(prev, s) || canJoin(s, next))) {
+        var joinLeft = canJoin(prev, s);
+        problem(joinLeft ? prev.from : s.from, joinLeft ? s.to : next.to, "只覆盖残片原文，合入允许的同句邻屏", "screen coverage soft: 第 " + (i + 1) + " 屏「" + s.text + "」只覆盖残片原文「" +
           p.sourceText + "」，请遵守 maxTo，并入允许的同句相邻屏（扩大相邻屏的 from/to）");
       }
       // 覆盖多个词却只译出 1–2 个汉字（v26 真轨「功率」2 字屏）：多半是半个词组或切词错误。
       // 首轮带原因重试；独立回答、句末短句和前面已判过的孤词不重复报。
       var han = (String(s.text || "").match(/\p{Script=Han}/gu) || []).length;
-      if (s.from === s.to && p.tokenEnd - p.tokenStart >= 4 && han > 0 && han <= 2 &&
-          !endsWithSentenceFinal(s.text) && !standaloneReply(s.text)) {
-        throw new Error("screen coverage soft: 第 " + (i + 1) + " 屏「" + s.text + "」只剩 " + han +
+      var danglingPrevious = sameSentence && !standaloneReply(prev.text) && /的$/.test(prev.text);
+      if (p.tokenEnd - p.tokenStart >= 4 && han > 0 && han <= 2 &&
+          (!endsWithSentenceFinal(s.text) || danglingPrevious)) {
+        problem(sameSentence ? prev.from : s.from, s.to, "像半个词组，译全动作和对象，避免悬空", "screen coverage soft: 第 " + (i + 1) + " 屏「" + s.text + "」只剩 " + han +
           " 个汉字，却覆盖了 " + (p.tokenEnd - p.tokenStart) + " 个词「" + p.sourceText +
-          "」，像半个词组；请并入同句相邻屏，或把切口挪到词组边界，让这屏独立读得通");
+          "」，像半个词组；请并入同句相邻屏，或把切口挪到词组边界，让这屏独立读得通", danglingPrevious && p.endsSentence);
       }
     });
+    // 量值错误仍然拒收。整块重试时也要告诉模型同时出现的分屏问题。
+    try {
+      validateQuantityScreens(out.map(function (s) {
+        return { originalText: joinRestoredWords(pieces.slice(s.from, s.to + 1).map(function (p) { return p.sourceText; })),
+          translation: s.text, pauseAfter: pieces[s.to].pauseAfter };
+      }), undefined, opts.pendingRepair);
+    } catch (error) {
+      if (opts.issues && opts.issues.length) error.message += "；" + Array.from(new Set(opts.issues.map(function (issue) { return issue.hint; }))).join("；");
+      throw error;
+    }
     return out;
   }
 
   // 两段文字的最长公共连续子串（忽略标点）。屏只有十几个字，O(n·m) 足够。
+  // 原文一句话里是否自己重复同一串词：拉丁文本按词（≥3 词），无空格文本按字（≥5 字）。
+  function sourceHasRepeatedPhrase(text) {
+    var words = String(text || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").replace(/^\s+|\s+$/g, "");
+    if (!words) return false;
+    if (words.indexOf(" ") >= 0) {
+      var w = words.split(" "), joined = " " + words + " ";
+      for (var i = 0; i < w.length; i++) {
+        for (var j = i + 3; j <= w.length; j++) {
+          var seq = " " + w.slice(i, j).join(" ") + " ";
+          if (joined.indexOf(seq) !== joined.lastIndexOf(seq)) return true;
+        }
+      }
+      return false;
+    }
+    for (var a = 0; a + 5 <= words.length; a++) {
+      for (var b = a + 5; b <= words.length; b++) {
+        if (words.indexOf(words.slice(a, b), a + 1) >= 0) return true;
+      }
+    }
+    return false;
+  }
+
   function longestCommonRun(a, b) {
     var strip = function (x) { return String(x || "").replace(/[\s，、。？！：；,.?!:;]/g, ""); };
     a = strip(a); b = strip(b);
@@ -3326,6 +3395,57 @@
     return best;
   }
   var SENTENCE_FINAL_RE = /[.!?。！？…‼⁇]["'”’)\]]*$/;
+
+  // 补译是独立调用；保留自定义风格、局部编号和实际存在的约束，不回送旧屏文和诊断全文。
+  function repairPrompt(opts, payload, single) {
+    var role = String(opts.systemPrompt || "").trim();
+    var prompt = role && role !== DEFAULT_SYSTEM_PROMPT ? buildSystemPrompt(opts.targetLang, opts.systemPrompt) :
+      "将任意语言字幕译成自然简洁的简体中文。日语按中文习惯重组。保留人称、语气、犹豫和转折，不擅加连接词。";
+    prompt += "\n上次：" + opts.repairReason + "。通读后只译本次 sentences，不增、不漏、不重复。专名、数字和单位完整准确，否定、条件、目的、比较不拆散。每屏≤maxChars字，屏尾不用句号、逗号、顿号或冒号，保留问叹号和句间句号。";
+    var context = ["sentenceLead", "previousSpeech", "nextSpeech"].filter(function (key) { return payload[key]; });
+    if (context.length) prompt += context.join("、") + "仅供判断指代和语气，勿翻译或续写。先找主语，别把邻近的物当成人称代词的先行词。";
+    if (payload.shortCharHints) prompt += "shortCharHints按组首id建议字数，不丢原意。";
+    if (!single) {
+      // 没有一个合法合并切口时，示例须完整展示所有必填的局部编号。
+      var fixed = payload.sentences.every(function (row) {
+        return row.every(function (p, i) { return i === row.length - 1 || (payload.maxTo && payload.maxTo[p.id] === p.id); });
+      });
+      if (fixed) {
+        var ids = payload.sentences.flat().map(function (p) { return { from: p.id, text: "…" }; });
+        return prompt + "\n按句界和maxTo逐项对应，不得合并、漏项或写to。每屏只译本项，信息不提前或推迟。量值与单位同屏，动作和对象不要挤到前屏。仅替换text，返回JSON " + JSON.stringify({ screens: ids });
+      }
+      prompt += "\n组间、句末和长停顿换屏。逐piece译，按序连续覆盖一次，只在本屏调语序，自检信息不提前或推迟。组内在词组边界切屏；同一件事尽量说完，残片不单列，不同意思和独立短答分屏。";
+      if (payload.maxTo) prompt += "每个from不得越过maxTo指定的最远to。";
+    }
+    return prompt + '\n只返回JSON {"screens":[{"from":"u0","text":"…"}]}' +
+      (single ? "，只译这一屏。" : "，from/to复制本次id，单个piece省略to，合并时必须写明to。");
+  }
+
+  // 只作为提示，不改输入切点或接收规则。沿用视觉分屏的平方偏差代价，
+  // 在各起点实际允许的区间内平衡行宽，避免贪心吃掉前半句、把末尾一个词孤立。
+  function coverageExample(pieces) {
+    var costs = [], ends = [];
+    costs[pieces.length] = 0;
+    for (var i = pieces.length - 1; i >= 0; i--) {
+      var text = "";
+      costs[i] = Infinity;
+      for (var j = i; j < pieces.length; j++) {
+        if (j > i && (pieces[j - 1].endsSentence || pieces[j - 1].pauseAfter ||
+            j > pieces[i].lastAllowed || pieces[j].tokenEnd - pieces[i].tokenStart > SEMANTIC_MAX_TOKENS)) break;
+        text = joinRestoredWords([text, pieces[j].sourceText]);
+        var cost = costs[j + 1] + Math.pow(SOURCE_DISPLAY_MAX_WIDTH - semanticDisplayWidth(text), 2);
+        if (cost < costs[i]) { costs[i] = cost; ends[i] = j; }
+      }
+    }
+    var rows = [];
+    for (var start = 0; start < pieces.length; start = ends[start] + 1) {
+      var row = { from: pieces[start].alias };
+      if (ends[start] > start) row.to = pieces[ends[start]].alias;
+      row.text = "…";
+      rows.push(row);
+    }
+    return rows;
+  }
 
   /** 整句送译，返回按 piece 覆盖的中文屏 [{from,to,text}]（from/to 为 piece 下标）。 */
   async function translateSentenceScreens(opts) {
@@ -3380,111 +3500,132 @@
       }
     });
     if (Object.keys(maxTo).length) payload.maxTo = maxTo;
+    var example = coverageExample(pieces);
     if (Object.keys(shortCharHints).length) payload.shortCharHints = shortCharHints;
-    var baseSys = buildSystemPrompt(opts.targetLang, opts.systemPrompt) + SCREEN_PROTOCOL_PROMPT;
-    if (payload.maxTo) baseSys += "\n为让双语同步换屏，maxTo 给出从指定 from 开始时允许的最远 to，严禁越过。例如 maxTo 中 u0 对应 u1 时，从 u0 起只能到 u0 或 u1。整句理解后分屏，后段内容留到后段。";
-    if (opts.previousSpeech) {
-      payload.previousSpeech = opts.previousSpeech;
-      baseSys += "\npreviousSpeech 是前一段已显示的原文，仅用来判断话题、指代和语气，不能翻译或续写它。只翻译 sentences。指代不明时保留代词，别把举例当成主题。";
+    if (opts.previousSpeech) payload.previousSpeech = opts.previousSpeech;
+    var baseSys;
+    if (opts.repairReason) {
+      if (opts.sentenceLead) payload.sentenceLead = opts.sentenceLead;
+      if (opts.nextSpeech) payload.nextSpeech = opts.nextSpeech;
+      baseSys = repairPrompt(opts, payload, pieces.length === 1);
+    } else {
+      baseSys = buildSystemPrompt(opts.targetLang, opts.systemPrompt) + SCREEN_PROTOCOL_PROMPT;
+      if (payload.maxTo) {
+        baseSys += "\nmaxTo[from] 是允许合并的最远 to；等于 from 时该片必须单独一屏。建议按此分屏（|换屏，-表示from到to）：" +
+          example.map(function (s) { return s.to ? s.from + "-" + s.to : s.from; }).join("|");
+      }
+      if (opts.previousSpeech) baseSys += "\npreviousSpeech 仅供判断话题、指代和语气，不翻译或续写。指代不明保留代词，别把举例当成主题。";
     }
-    baseSys += "\n分屏前先给每个 piece 想一句独立译文，再把相邻 piece 的译文按屏合并；每屏 text 只能是它覆盖的这些 piece 译文按顺序拼接的结果，不得跨 piece 重排整句中文：本屏的每个意思必须出自本屏覆盖的 piece，后一个 piece 的意思绝不能提前出现在前一屏。逐屏自检：若某屏译文里出现本屏 sourceCues 没有的词（更晚出现的动作、数字、地名），或同一意思在相邻两屏重复，就是屏位错配，必须改屏文，而不是改 from/to。";
     var userContent = JSON.stringify(payload);
-    // 内核级自愈：lenient 降级（丢弃倒写/重叠屏、置空巨型屏）会在覆盖里留下「无译文
-    // piece」——渲染层回退英文的局部洞（2026-10-04 真机 0.4.17：clip 48-78s 三处落洞）。
-    // 对洞区间再发一次请求只补洞；补不出才回退。retryHoles 默认开，浏览器扩展与
-    // 模块共享同一行为；并发受限环境可传 retryHoles:false 关闭。
-    var retryHoles = opts.retryHoles !== false;
+    // 首轮结构有歧义时整块重试。已确定范围的缺译只修一次，禁止再从子请求派生重试。
     var lastError = null;
-    for (var attempt = 0; attempt < 2; attempt++) {
+    for (var attempt = 0; attempt < (opts.repairReason ? 1 : 2); attempt++) {
+      // Never enqueue a correction after the preceding response cancelled this job.
+      if (opts.signal && opts.signal.aborted) throw runtimeAbortErrorForCore();
       var content = await chatCompletion({
         apiBaseUrl: opts.apiBaseUrl, apiMode: opts.apiMode,
         apiKey: opts.apiKey,
         apiModel: opts.apiModel,
         temperature: opts.temperature,
         reasoningEffort: opts.reasoningEffort,
-        systemContent: attempt ? baseSys + "\n上一次输出未通过覆盖校验（" + String(lastError && lastError.message) + "）：屏必须按顺序首尾相接、恰好覆盖全部 piece 一次，原文句末标点之后必须换屏，每屏不超过 maxChars 字，每屏文字对应它覆盖的原文。" : baseSys,
+        systemContent: attempt ? baseSys + "\n上一次输出未通过覆盖校验（" + lastError.message +
+          "）。按以下完整模板逐屏翻译，只替换text。每项只译标明范围，勿漏尾项，原句未完勿续写：" +
+          JSON.stringify({ screens: example }) : baseSys,
         userContent: userContent,
         timeoutMs: opts.timeoutMs,
         fetchImpl: opts.fetchImpl,
         onUsage: opts.onUsage,
+        usagePhase: opts.repairReason ? "repair" : attempt ? "retry" : "translation",
         signal: opts.signal,
       });
+      var firstPass = !attempt && !opts.repairReason;
+      var issues = [];
       try {
         var screens = parseScreenCoverageResponse(content, pieces, {
-          lenient: !!opts.lenient, strictSoft: attempt === 0, maxVisualWidth: opts.maxVisualWidth,
+          lenient: !!opts.lenient, strictSoft: true, maxVisualWidth: opts.maxVisualWidth,
+          issues: firstPass ? issues : null, pendingRepair: firstPass && opts.retryHoles !== false,
         });
-        if (retryHoles && opts.lenient) screens = await healCoverageHoles(screens, pieces, opts);
-        return screens;
       } catch (error) {
-        // fail-soft-ok: 只吞覆盖校验错误换一次重试，两次都失败时在循环后原样抛出 lastError。
-        if (!/screen coverage/.test(String(error && error.message))) throw error;
+        // fail-soft-ok: 首轮覆盖错误随原块重试一次，末次错误在循环结束后原样抛出。
+        if (!/^screen coverage/.test(String(error && error.message))) throw error;
         lastError = error;
+        continue;
       }
+      var holes = screens.filter(function (s) { return !s.text; });
+      if (issues.length) {
+        // 句末残片与前屏有明确衔接证据时只修这对，其余问题保留整句上下文。
+        var pairOnly = issues.length === 1 && issues[0].pairOnly && !holes.length;
+        issues.sort(function (a, b) { return a.from - b.from; });
+        var from = issues[0].from, to = issues[0].to;
+        while (!pairOnly && from > 0 && !pieces[from - 1].endsSentence && !pieces[from - 1].pauseAfter) from--;
+        var local = issues.every(function (issue) {
+          if (issue.from > to + 1) return false;
+          to = Math.max(to, issue.to);
+          while (!pairOnly && to + 1 < pieces.length && !pieces[to].endsSentence && !pieces[to].pauseAfter) to++;
+          return true;
+        });
+        if (local && holes.every(function (s) { return s.from >= from && s.to <= to; })) {
+          var hints = new Set(issues.map(function (issue) { return issue.hint; }));
+          if (holes.length) hints.add("漏译");
+          return repairScreenWindow(screens, pieces, opts, from, to, Array.from(hints).join("；"));
+        }
+        lastError = new Error(issues[0].reason);
+        continue;
+      }
+      if (!holes.length || opts.retryHoles === false) return screens;
+      if (!firstPass) {
+        if (opts.lenient) return screens;
+        throw new Error("screen coverage missing translation after retry");
+      }
+      if (holes.length !== 1 || screens.length === 1) {
+        lastError = new Error("screen coverage missing translations");
+        continue;
+      }
+      return repairScreenWindow(screens, pieces, opts, holes[0].from, holes[0].to, "漏译");
     }
     throw lastError;
   }
 
-  /**
-   * lenient 覆盖的补洞：找出没有任何译文屏覆盖的 piece 区间，对每段洞发一次独立请求
-   *（piece 子集 + 同配置），把补出的屏以 piece 偏移量拼回。补洞失败静默维持回退，
-   * 不影响主结果；只针对 lenient（strict 路径整体成功，无洞）。
-   */
-  async function healCoverageHoles(screens, pieces, opts) {
-    var covered = new Array(pieces.length);
-    (screens || []).forEach(function (s) {
-      if (String(s.text || "").trim()) {
-        for (var i = s.from; i <= s.to; i++) if (i >= 0 && i < pieces.length) covered[i] = true;
-      }
-    });
-    var holes = [];
-    for (var i = 0; i < pieces.length; i++) {
-      if (covered[i]) continue;
-      var j = i; while (j < pieces.length && !covered[j]) j++;
-      holes.push([i, j - 1]); i = j;
-    }
-    if (!holes.length) return screens;
-    var out = (screens || []).slice();
-    var healed = [];
-    for (var h = 0; h < holes.length; h++) {
-      var a = holes[h][0], b = holes[h][1];
-      try {
-        if (opts.signal && opts.signal.aborted) throw new Error("aborted");
-        var sub = pieces.slice(a, b + 1).map(function (p, k) {
-          var copy = {}; Object.keys(p).forEach(function (key) { copy[key] = p[key]; });
-          copy.content = p.sourceText;
-          copy.start = p.startMs;
-          copy.end = p.endMs;
-          copy.semanticGroupId = "h" + k;
-          return copy;
-        });
-        var fix = await translateSentenceScreens(Object.assign({}, opts, { pieces: sub, lenient: true, retryHoles: false }));
-        (fix || []).forEach(function (s) {
-          if (String(s.text || "").trim()) {
-            healed.push([a + s.from, a + s.to]);
-            out.push({ from: a + s.from, to: a + s.to, text: String(s.text) });
-          }
-        });
-      } catch (e) {
-      // 补洞失败维持英文回退，不连坐主结果；但必须留痕，禁止静默空跑。
-      if (opts.onHoleHealFailure) {
-        opts.onHoleHealFailure(e, a, b);
-      } else {
-        console.warn("[dualsub] coverage-hole heal failed [" + a + "-" + b + "]", e && e.message || e);
+  // 原始 piece 保留时间和 token 坐标，子请求只把别名从 u0 重新编号。整块依据原范围复验。
+  async function repairScreenWindow(screens, pieces, opts, from, to, reason) {
+    var before = pieces[from - 1];
+    var previous = before ? (before.pauseAfter ? "" : before.sourceText) : opts.previousSpeech;
+    // 紧邻一屏不一定含主语。补回同句更早的完整 piece，沿用分块的上下文预算。
+    var lead = [], used = previous ? previous.length : 0;
+    if (before && !before.endsSentence && !before.pauseAfter) {
+      for (var i = from - 2; i >= 0; i--) {
+        var p = pieces[i];
+        used += p.sourceText.length + 1;
+        if (p.endsSentence || p.pauseAfter || used > 240) break;
+        lead.unshift(p.sourceText);
       }
     }
+    var next = !pieces[to].endsSentence && !pieces[to].pauseAfter && pieces[to + 1];
+    try {
+      var fix = await translateSentenceScreens(Object.assign({}, opts, {
+        pieces: opts.pieces.slice(from, to + 1), previousSpeech: previous,
+        sentenceLead: joinRestoredWords(lead), nextSpeech: next && next.sourceText,
+        repairReason: reason, lenient: false,
+      }));
+      var joined = screens.filter(function (s) { return s.to < from || s.from > to; });
+      fix.forEach(function (s) { joined.push({ from: from + s.from, to: from + s.to, text: s.text }); });
+      joined.sort(function (a, b) { return a.from - b.from; });
+      var raw = JSON.stringify({ screens: joined.map(function (s) {
+        return { from: pieces[s.from].alias, to: pieces[s.to].alias, text: s.text };
+      }) });
+      return parseScreenCoverageResponse(raw, pieces, { strictSoft: true, maxVisualWidth: opts.maxVisualWidth });
+    } catch (error) {
+      // 仅宽松调用方保留有洞原结果；网络、鉴权、取消等错误始终向上传递。
+      if (!opts.lenient || !/^screen coverage/.test(String(error.message))) throw error;
+      // 宽松模式可以回退缺译原文，但不能因此绕开量值校验。
+      validateQuantityScreens(screens.map(function (s) {
+        return { originalText: joinRestoredWords(pieces.slice(s.from, s.to + 1).map(function (p) { return p.sourceText; })),
+          translation: s.text, pauseAfter: pieces[s.to].pauseAfter };
+      }));
+      if (opts.onHoleHealFailure) opts.onHoleHealFailure(error, from, to);
+      else console.warn("[dualsub] coverage-hole heal failed", from, to);
+      return screens;
     }
-    // 洞补上后撤掉同区间的空白占位屏（lenient 的 gap-fill/置空产物），不留给消费方重复覆盖。
-    if (healed.length) {
-      out = out.filter(function (s) {
-        if (String(s.text || "").trim()) return true;
-        for (var i = 0; i < healed.length; i++) {
-          if (s.from <= healed[i][1] && healed[i][0] <= s.to) return false;
-        }
-        return true;
-      });
-    }
-    out.sort(function (x, y) { return x.from - y.from; });
-    return out;
   }
 
   var DEFAULT_BLOCK_TRANSLATION_PROMPT =
@@ -3574,7 +3715,8 @@
   // v26: 残词分屏提示和软校验改变了翻译输出。
   // v27: 分屏提示改为逐 piece 翻译并加入屏位自检；两字残片软校验。旧缓存重算。
   // v28: 压缩通用与分屏提示词措辞（约 -94 tokens/请求），规则不变；旧缓存重算。
-  var BLOCK_CONTRACT_VERSION = "block-v28";
+  // v29: 已签名的旧译文仍可能包含带标点的孤屏；按新分句与补译规则重新生成。
+  var BLOCK_CONTRACT_VERSION = "block-v30";
 
   var BLOCK_SEGMENT_MAX_GAP_MS = 750;
   var BLOCK_MIN_DISPLAY_MS = 300;
@@ -4238,6 +4380,15 @@
       }
     }
     var headersReceived = false;
+    var usageReported = false;
+    function reportUsage(data) {
+      if (usageReported) return;
+      usageReported = true;
+      if (typeof opts.onUsage === "function") {
+        // fail-soft-ok: observer failures cannot invalidate a received translation.
+        try { opts.onUsage(data && data.usage || null, opts.usagePhase || "translation"); } catch (_) {}
+      }
+    }
     try {
       var resp = await fetchImpl(url, fetchOpts);
       headersReceived = true;
@@ -4293,14 +4444,17 @@
         throw httpErr;
       }
       if (externalSignal && externalSignal.aborted) throw runtimeAbortErrorForCore();
+      reportUsage(data);
+      if (externalSignal && externalSignal.aborted) throw runtimeAbortErrorForCore();
       var responseTextOutput = responses ? readResponsesText(data) : null;
-      if (typeof opts.onUsage === "function" && data && data.usage) {
-        try { opts.onUsage(data.usage); } catch (_) {}
-      }
       if (responses) return responseTextOutput;
       return data && data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : "";
     } catch (e) {
       var aborted = e && (e.name === "AbortError" || /abort/i.test(String(e.message || "")));
+      if (resp && resp.ok && !aborted && !(externalSignal && externalSignal.aborted) &&
+          !timeoutTriggered && !(deadlineAt > 0 && Date.now() >= deadlineAt)) {
+        reportUsage(e && e.apiResponse || data);
+      }
       if (aborted) {
         if (externalSignal && externalSignal.aborted && !timeoutTriggered) throw new Error("translate aborted");
         throw new Error("translate timeout (" + timeoutMs + "ms)");
@@ -4397,7 +4551,11 @@
       if (!payload || payload === "[DONE]") continue;
       var event = JSON.parse(payload);
       if (event.type === "response.completed") return event.response;
-      if (["response.failed", "response.incomplete", "error"].includes(event.type)) throw responsesError(event.type);
+      if (["response.failed", "response.incomplete", "error"].includes(event.type)) {
+        var error = responsesError(event.type);
+        error.apiResponse = event.response;
+        throw error;
+      }
     }
     throw responsesError("缺少完成事件");
   }
