@@ -12,25 +12,31 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 function fixture() {
   const gate = Core.makeAdaptiveGate({max:1, min:1});
   const clips = Array.from({length:24}, (_, index) => ({index, startMs:index*10000,
-    endMs:(index+1)*10000, cues:[{index, content:"clip " + index}]}));
+    endMs:(index+1)*10000, cues:[{index, start:index*10000, end:(index+1)*10000, content:"clip " + index}]}));
   const state = {clips, cues:clips[0].cues, clipState:{}, clipInflight:{}, clipBackoff:{},
     clipRevived:{}, clipUnits:{}, translationInflight:{}, requestGeneration:1, timelineEpoch:1,
-    currentClipIdx:0, lastPrefetchMs:-1e9, segmentationMode:"block", videoEl:{paused:true}};
+    currentClipIdx:0, lastPrefetchMs:-1e9, segmentationMode:"block", videoEl:{paused:true,currentTime:1}};
   const config = {enabled:true, apiBaseUrl:"fixture", apiModel:"fixture", apiKey:"fixture"};
   const timers = new Set(), later = [], sent = [];
   const ctx = vm.createContext({state, config, console, document:{hidden:false},
     Core:{...Core, translateContextBlock: async ({cues}) => {
       sent.push(cues[0].index);
-      return {units:[{startMs:0,endMs:1000,translation:"已翻译"}]};
+      const timeline = Core.buildCanonicalTokenTimeline(cues);
+      const segment = {segmentId:"b0", tokenStart:0, tokenEnd:timeline.tokens.length,
+        sourceFingerprint:timeline.sourceFingerprint, translation:"已翻译"};
+      segment.integrity = Core.semanticSegmentIntegrity(segment);
+      const segments = [segment];
+      return {segments, units:Core.materializeReadableSemanticUnits(segments,cues,{requireIntegrity:true})};
     }},
     PREFETCH_INTERVAL_MS:1500, RETRY_INTERVAL_MS:1000, SEEK_SETTLE_MS:100,
     setTimeout:fn=>{later.push(fn);return fn;}, clearTimeout(){},
     setInterval:fn=>{timers.add(fn);return fn;}, clearInterval:fn=>timers.delete(fn),
-    currentTimeMs:()=>1000, currentClipLatencyMs:()=>60000, ensureGate:()=>gate,
+    currentClipLatencyMs:()=>60000, ensureGate:()=>gate,
     translationIdentitySnapshot:()=>config, clipCacheKey:c=>String(c.index),
     beginRuntimeRequest:()=>({}), isRuntimeRequestCurrent:()=>true, endRuntimeRequest(){},
-    readVerifiedClipCache:async()=>null, writeCache:async()=>{}, fetchTranslation(){throw Error("no network");},
-    recordClipLatency(){}, commitPendingUsage(){}, requestRender(){}, rebuildRenderTimeline(){},
+    readVerifiedClipCache:async()=>null, writeEntry:async()=>{}, CACHE_ENTRY_PREFIX:"fixture:", CACHE_MAX_ENTRIES:3,
+    fetchTranslation(){throw Error("no network");},
+    recordClipLatency(){}, commitPendingUsage(){}, rebuildRenderTimeline(){},
     startRenderLoop(){}, stopRenderLoop(){}, maybePauseForFirstTranslation(){}, maybeResumeAfterFirstTranslation(){}
   });
   function section(first, next) {
@@ -45,14 +51,85 @@ function fixture() {
     section("function prefetchWindowIncomplete(","function usageSnapshot("),
     section("async function translateFullSrtBatch(","async function runFullSrtPreparation("),
     section("function retryTick(","function rebuildRenderTimeline("),
+    section("function currentTimeMs(","/**"),
     section("function startPrefetchLoop(","function bindVideo("),
-    section("function onSeeking(","function requestRender(")
+    section("function onSeeking(","function teardownRuntime(")
   ].join("\n"),ctx);
   function drain() { while (later.length) later.shift()(); }
-  function seek(idx) { ctx.currentTimeMs=()=>clips[idx].startMs+1000; ctx.onSeeking(); ctx.onSeeked(); drain(); }
+  function seek(idx) { state.videoEl.currentTime=clips[idx].startMs/1000+1; ctx.onSeeking(); ctx.onSeeked(); drain(); }
   return {ctx, state, gate, sent, timers, drain, seek};
 }
+function renderFixture() {
+  const f=fixture(), {ctx,state}=f;
+  const row=()=>({classList:{add(){},remove(){},toggle(){}}});
+  const r=state.renderer={isConnected:true, dataset:{}, _orig:row(), _trans:row(), querySelector:()=>null};
+  Object.assign(ctx,{currentPageVideoId:()=>state.videoId,updateNativeCaptionVisibility(){},fitSubtitleRows(){}});
+  ctx.config.showOriginal=true;
+  state.videoId="fixture";
+  state.firstClipReady=true;
+  for(const c of state.clips) state.clipState[c.index]="done";
+  // R5 media timestamps and display windows, with distinct stand-in strings for each pair.
+  state.renderUnits=[
+    {start:94296,end:97795,clipIdx:9,unitId:"a",originalText:"first",translation:"第一屏"},
+    {start:97795,end:100795,clipIdx:9,unitId:"b",originalText:"second",translation:"第二屏"},
+    {start:142453,end:146495,clipIdx:14,unitId:"old",originalText:"later",translation:"旧屏"}
+  ];
+  return {...f,v:state.videoEl,paint:()=>[r._orig.textContent,r._trans.textContent,r.dataset.unitId||""]};
+}
 const cases = [];
+cases.push(["warm backward seek paints both rows on seeked and tracks the clock before debounce",async()=>{
+  for(const paused of [false,true]) {
+    const {ctx,state,v,paint,sent,drain}=renderFixture();
+    v.paused=paused; v.currentTime=144.50991; ctx.onRenderTick();
+    assert.deepEqual(paint(),["later","旧屏","old"]);
+    ctx.onSeeking(); v.currentTime=94.823894; ctx.onRenderTick();
+    assert.deepEqual(paint().slice(0,2),["",""]); // still dragging
+    ctx.onSeeked();
+    assert.deepEqual(paint(),["first","第一屏","a"],"94.824s: first seeked paint, before any timer or frame");
+    assert.equal(state.seeking,true,"wait and prefetch must remain debounced");
+    if(!paused) {
+      v.currentTime=95.368996; ctx.onRenderTick(); assert.deepEqual(paint(),["first","第一屏","a"]);
+      v.currentTime=97.795; ctx.onRenderTick(); assert.deepEqual(paint(),["second","第二屏","b"]);
+      v.currentTime=100.795; ctx.onRenderTick(); assert.deepEqual(paint(),["","",""]);
+    }
+    drain(); await flush();
+    assert.equal(v.paused,paused);
+    assert.deepEqual(paint(),paused?["first","第一屏","a"]:["","",""]);
+    assert.deepEqual(sent,[],"warm window must not be translated again");
+  }
+}]);
+cases.push(["a new drag cancels the warm preview; cold wait and prefetch only start after settle",async()=>{
+  const {ctx,state,v,paint,sent,drain}=renderFixture(), waits=[];
+  state.firstClipReady=false; state.waitPausedAt=1;
+  ctx.maybePauseForFirstTranslation=i=>waits.push(i);
+  delete state.clipState[15];
+  state.renderUnits.push({start:150000,end:160000,clipIdx:15,unitId:"cold",originalText:"pending",translation:null});
+  ctx.onSeeking(); v.currentTime=94.296; ctx.onSeeked();
+  assert.deepEqual(paint(),["first","第一屏","a"]);
+  ctx.onSeeking(); ctx.requestRender();
+  assert.deepEqual(paint(),["","",""]);
+  v.currentTime=151; ctx.onSeeked(); ctx.onRenderTick(); await flush();
+  assert.deepEqual(paint(),["","",""]);
+  assert.deepEqual(waits,[]); assert.deepEqual(sent,[]);
+  drain(); await flush();
+  assert.deepEqual(waits,[15]); assert.deepEqual(sent,[15]);
+  assert.equal(v.paused,true);
+}]);
+cases.push(["seek into silence, an ad or another video cannot show the old pair",async()=>{
+  for(const mode of ["silence","ad-showing","ad-interrupting","spa"]) {
+    const {ctx,state,v,paint,drain}=renderFixture();
+    v.currentTime=144.50991; ctx.onRenderTick(); ctx.onSeeking();
+    v.currentTime=mode==="silence"?100.795:94.824;
+    state.renderer.parentElement={classList:{contains:name=>mode===name}};
+    if(mode==="spa") {
+      ctx.currentPageVideoId=()=>"next";
+      ctx.resetForNewVideo=()=>{state.renderUnits=[];};
+    }
+    ctx.onSeeked(); assert.deepEqual(paint(),["","",""],mode);
+    if(mode==="spa") assert.equal(state.videoId,null);
+    drain(); assert.deepEqual(paint(),["","",""],mode);
+  }
+}]);
 cases.push(["paused window grows past four clips and stops at completion", async () => {
   const {ctx,state,sent,timers}=fixture();
   for(let i=0;i<4;i++) state.clipState[i]="done";

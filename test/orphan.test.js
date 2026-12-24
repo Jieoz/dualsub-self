@@ -4,6 +4,7 @@
 const assert = require('node:assert/strict');
 globalThis.fetch = () => { throw new Error('offline: network forbidden'); };
 const C = require('../core.js');
+const { planningCutIds } = require("./planning-wire.js");
 const counts = { PASS: 0, FAIL: 0, ERROR: 0 };
 const screen = (i, text, j = i) => ({ from: `u${i}`, to: `u${j}`, text });
 const cases = [
@@ -48,9 +49,9 @@ async function check(t, bypassBoundary) {
     const [sys, user] = JSON.parse(opts.body).messages;
     const payload = JSON.parse(user.content);
     let reply;
-    if (payload.groups) {
+    if (payload.tokens) {
       plans.push(payload);
-      assert.ok(payload.groups.includes(`g${cut - 1}`));
+      assert.ok(planningCutIds(payload).includes(`g${cut - 1}`));
       reply = {semanticCutsAfter: [`g${cut - 1}`]};
     } else {
       const row = payload.sentences.flat();

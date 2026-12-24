@@ -30,6 +30,7 @@
 const fs = require("fs");
 const path = require("path");
 const Core = require("../core.js");
+const { planningCutIds } = require("./planning-wire.js");
 const EXT_VERSION = require("../manifest.json").version;
 
 /* ----------------------------- 参数解析 ----------------------------- */
@@ -96,18 +97,18 @@ function loadOriginalCues(limit) {
 }
 
 /* ---------------- mock 模型：逐 unit 复制 coverage ledger ---------------- */
-function structuralMockZh(index) { return "完整块译文" + String(index + 1); }
+function structuralMockZh(index) { return "第" + String(index + 1) + "屏译文"; }
 function makeMockFetch(stats, opts) {
   opts=opts||{};const REASON_MS=opts.reasonMs!=null?opts.reasonMs:20,PER_CHAR_MS=opts.perCharMs!=null?opts.perCharMs:1;
   return function mockFetch(url,fetchOpts){
     const body=JSON.parse(fetchOpts.body),payload=JSON.parse((body.messages[1]&&body.messages[1].content)||"{}");
-    if (Array.isArray(payload.tokens)) {
+    if (Array.isArray(payload.tokens) || payload.currentWordCount != null) {
       if (stats.reqTally) stats.reqTally[payload.currentWordCount != null ? "refine" : "restore"]++;
       if (stats.reqBytes) { const k = payload.currentWordCount != null ? "refine" : "restore";
         stats.reqBytes[k].n++; stats.reqBytes[k].body += JSON.stringify(payload).length;
         stats.reqBytes[k].sys += ((body.messages&&body.messages[0]&&body.messages[0].content)||"").length; }
-      // groups 现在是纯切点 id 列表（"g0".."gN"）；refine 仍发 {fromId,toId,text}
-      const rawGroups = payload.groups || [];
+      // Default restoration uses tuples; custom planning and refinement retain their old fields.
+      const rawGroups = planningCutIds(payload);
       const cuts = rawGroups.filter((g, i) => i >= 11 && i % 12 === 11)
         .map((g) => (typeof g === "string" ? g : g && g.toId)).filter(Boolean);
       const content = JSON.stringify({ semanticCutsAfter: cuts });
@@ -119,8 +120,17 @@ function makeMockFetch(stats, opts) {
       stats.reqBytes.translate.sys += ((body.messages&&body.messages[0]&&body.messages[0].content)||"").length; }
     const pieces=(payload.sentences||[]).flat();
     // The structural translator must echo the fixture's measurements in the same piece.
-    const screens=pieces.map((p,i)=>({from:p.id,to:p.id,text:structuralMockZh(i) +
-      (p.text.match(/[+-]?\d[\d,.]*\s*-?\s*(?:°\s*[CF]|%|[a-z]+(?:\/[a-z]+)?)/gi)||[]).map(s=>' 读数'+s).join('')}));
+    const screens=pieces.map((p,i)=>{
+      const readings=(p.text.match(/[+-]?\d[\d,.]*\s*-?\s*(?:°\s*[CF]|%|[a-z]+(?:\/[a-z]+)?)/gi)||[])
+        .map(s=>s.replace(/\s*seconds?$/i,'秒').replace(/\s*minutes?$/i,'分钟').replace(/\s*watts?$/i,'瓦'));
+      // Independently spell out simple spoken electrical readings in the structural fixture.
+      const digits='zero one two three four five six seven eight nine ten'.split(' ');
+      for(const m of p.text.matchAll(/\b(\w+)(?: whole)? (kilowatt|watt|volt|amp)s?\b/gi)) {
+        const value=digits.indexOf(m[1].toLowerCase());
+        if(value>=0) readings.push(value+({kilowatt:'千瓦',watt:'瓦',volt:'伏',amp:'安'})[m[2].toLowerCase()]);
+      }
+      return {from:p.id,to:p.id,text:readings.length ? '读数为'+readings.join('，') : structuralMockZh(i)};
+    });
     const content=JSON.stringify({screens}),t0=Date.now(),thinkMs=REASON_MS+content.length*PER_CHAR_MS;
     return new Promise(resolve=>setTimeout(()=>{stats.requestMs.push(Date.now()-t0);resolve({ok:true,status:200,json:async()=>({choices:[{message:{content}}]}),text:async()=>""})},thinkMs));
   };
@@ -159,7 +169,7 @@ async function run() {
   });
 
   const stats = { requestMs: [], retries429: 0, clipFallbacks: 0, emptyClips: 0,
-                  refineFailures: [], usage: { prompt: 0, completion: 0, reasoning: 0, requests: 0 },
+                  refineFailures: [], usage: { prompt: 0, completion: 0, reasoning: 0, requests: 0, missing: 0 },
                   reqTally: { restore: 0, refine: 0, translate: 0 },
                   reqBytes: { restore: {n:0,body:0,sys:0}, refine: {n:0,body:0,sys:0}, translate: {n:0,body:0,sys:0} },
                   firstUnitMs: null, totalMs: 0, clipMs: [] };
@@ -209,7 +219,8 @@ async function run() {
     try {
       // 跟随浏览器的上文范围和本块覆盖规则。
       result=await Core.translateContextBlock(Object.assign({cues:clip.cues,previousSpeech:clip.previousSpeech,bypassBoundary:clip.index===0,maxVisualWidth:48,onRefineFailure:(m)=>stats.refineFailures.push(m),onUsage:(u)=>{
-        const p=Number(u&&(u.prompt_tokens??u.input_tokens))||0, c=Number(u&&(u.completion_tokens??u.output_tokens))||0;
+        if (u == null) { stats.usage.missing++; return; }
+        const p=Number(u.prompt_tokens??u.input_tokens)||0, c=Number(u.completion_tokens??u.output_tokens)||0;
         stats.usage.prompt+=p; stats.usage.completion+=c; stats.usage.requests++;
         const d=(u&&(u.completion_tokens_details||u.output_tokens_details))||{};
         stats.usage.reasoning+=Number(d.reasoning_tokens)||0;
@@ -391,9 +402,9 @@ function printStats(stats, renderUnits, a) {
   {
     const u = stats.usage;
     const total = u.prompt + u.completion;
-    console.log("Token 用量    : prompt", u.prompt, "/ completion", u.completion, "/ total", total,
-                " (reasoning " + u.reasoning + ", 有 usage 的请求 " + u.requests + ")");
-    if (renderUnits.length) {
+    console.log("Token 用量    :", u.requests ? `prompt ${u.prompt} / completion ${u.completion} / total ${total} (reasoning ${u.reasoning})` : "未知",
+                `有 usage 的请求 ${u.requests}，缺 usage 的请求 ${u.missing}`);
+    if (renderUnits.length && u.requests && !u.missing) {
       console.log("Token 效率    : 每屏", (total / renderUnits.length).toFixed(1), "tokens / 每 clip",
                   (total / Math.max(1, stats.clipMs.length)).toFixed(0), "tokens");
     }

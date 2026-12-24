@@ -38,17 +38,48 @@
   function updateUsageInfo(usage) {
     var el = $("usageInfo");
     if (!el) return;
+    var text = formatUsageInfo(usage);
+    if (el.textContent !== text) el.textContent = text;
+  }
+
+  function formatUsageInfo(usage, compact) {
     usage = usage || {};
     var requests = Number(usage.requests) || 0;
-    if (!requests) {
-      el.textContent = "本页尚无可统计的 API Token";
-      return;
+    var scope = "Token 用量不是费用；含本页播放、预取及全轨准备，非导出专属。";
+    if (!requests) return compact ? "准备期间本页尚无回执（非导出专属）" : "本页尚无 API 响应回执；未报告用量不等于零。\n" + scope;
+    function counts(value) {
+      var n = Number(value.requests) || 0;
+      var known = value.knownRequests == null ? n : Number(value.knownRequests) || 0;
+      return n + " 次 · 已知 " + known + " · 未知 " + (Number(value.unknownRequests) || 0);
     }
-    el.textContent =
-      "本页 API：" + requests + " 次请求 · 输入 " + (Number(usage.promptTokens) || 0) +
-      " · 输出 " + (Number(usage.completionTokens) || 0) +
-      " · 总计 " + (Number(usage.totalTokens) || 0) + " Token" +
-      ((Number(usage.reasoningTokens) || 0) ? "（含推理 " + Number(usage.reasoningTokens) + "）" : "");
+    if (compact) {
+      var hasTotal = usage.reported ? usage.reported.totalTokens > 0 : usage.totalTokens != null;
+      return "准备期间本页：" + counts(usage) + "\n已知总计 " + (hasTotal ? usage.totalTokens : "未知") +
+        " Token（含预取，非导出专属，不是费用）";
+    }
+    function tokens(value) {
+      return [["输入", "promptTokens"], ["输出", "completionTokens"], ["总计", "totalTokens"],
+        ["含推理", "reasoningTokens"]].map(function (field) {
+        var reported = value.reported ? Number(value.reported[field[1]]) || 0 :
+          (value[field[1]] != null ? Number(value.requests) || 0 : 0);
+        return field[0] + " " + (reported ? Number(value[field[1]]) || 0 : "未知") +
+          (reported && reported < value.requests ? "（" + reported + " 次有值）" : "");
+      }).join(" · ");
+    }
+    var lines = ["本页 API 回执：" + counts(usage), "已知用量合计：" + tokens(usage) + " Token"];
+    var phases = usage.phases || {};
+    [["plan", "分句"], ["translation", "翻译"], ["repair", "补译"], ["retry", "重试"]].forEach(function (entry) {
+      var value = phases[entry[0]];
+      if (value) lines.push(entry[1] + "：" + counts(value) + (value.requests ? "；" + tokens(value) : ""));
+    });
+    var cache = usage.cacheTokens || {};
+    var fields = Object.keys(cache);
+    if (!fields.length) lines.push("供应商缓存 Token：未报告（不代表 0）");
+    fields.forEach(function (field) {
+      lines.push("供应商缓存 " + field + "：" + cache[field].tokens + "（" + cache[field].requests + " 次有值）");
+    });
+    lines.push(scope);
+    return lines.join("\n");
   }
 
   /** 获取当前活动标签页 */
@@ -250,6 +281,15 @@
   var currentTabId = null;
   var currentOrigin = null;
 
+  async function refreshPageStatus() {
+    var resp = await sendToTab(currentTabId, { type: "get-state" });
+    if (resp) {
+      if ($("playbackStatus")) $("playbackStatus").textContent = resp.playbackStatus || "";
+      updateUsageInfo(resp.apiUsage);
+    }
+    return resp;
+  }
+
   async function init() {
     var tab = await activeTab();
     currentTabId = tab ? tab.id : null;
@@ -264,13 +304,19 @@
 
     // 轨道清单仍向内容脚本要（拿不到就只有 auto）
     if (currentTabId != null) {
-      var resp = await sendToTab(currentTabId, { type: "get-state" });
+      var resp = await refreshPageStatus();
       if (resp && resp.tracks) {
         fillTracks(resp.tracks);
         trySetSelect("sourceLang", stored.sourceLang || "auto");
-        if ($("playbackStatus")) $("playbackStatus").textContent = resp.playbackStatus || "";
-        updateUsageInfo(resp.apiUsage);
       }
+      // 只读取内容脚本状态，不触发翻译；长请求期间也可看到逐响应阶段回执。
+      var refreshing = false;
+      var usageTimer = setInterval(async function () {
+        if (refreshing) return;
+        refreshing = true;
+        try { await refreshPageStatus(); } finally { refreshing = false; }
+      }, 1000);
+      window.addEventListener("pagehide", function () { clearInterval(usageTimer); }, { once: true });
     }
   }
 
@@ -335,27 +381,37 @@
       var controller = new AbortController();
       var cancelTest = function () { controller.abort(); };
       window.addEventListener("pagehide", cancelTest, {once:true});
+      var usageReceipts = [];
+      function receiptText() {
+        return "\n连接测试 API 回执：" + usageReceipts.length + " 次（不计入本页播放用量）" +
+          usageReceipts.map(function (receipt) {
+            var usage = receipt.usage || {};
+            var input = usage.prompt_tokens != null ? usage.prompt_tokens : usage.input_tokens;
+            var output = usage.completion_tokens != null ? usage.completion_tokens : usage.output_tokens;
+            var total = usage.total_tokens;
+            if (total == null && typeof input === "number" && typeof output === "number") total = input + output;
+            return "\n" + (receipt.phase || "translation") + "：总计 " +
+              (typeof total === "number" && Number.isFinite(total) && total >= 0 ? total : "未知") + " Token";
+          }).join("");
+      }
       try {
-        var usageResult;
         var result = await Core.translateContextBlock(Object.assign({}, cfg, {
           cues: [{start: 0, end: 3200, content: "In a vacuum, the splash disappears."}],
           signal: controller.signal, fetchImpl: popupTranslationFetch(cfg, controller.signal),
-          bypassBoundary: true, onUsage: function (usage) { usageResult = usage; }
+          bypassBoundary: true, onUsage: function (usage, phase) { usageReceipts.push({usage:usage, phase:phase}); }
         }));
         var sample = result.units.map(function (unit) { return unit.translation; }).join(" ");
-        resp = {ok: !!sample, sample: sample, usage: usageResult, error: "接口未返回可显示的译文"};
+        resp = {ok: !!sample, sample: sample, error: "接口未返回可显示的译文"};
       } catch (error) {
-        setStatus("连接失败：" + error.message, "err");
+        setStatus("连接失败：" + error.message + receiptText(), "err");
         return;
       } finally {
         window.removeEventListener("pagehide", cancelTest);
       }
       if (resp.ok) {
-        var usage = resp.usage || {};
-        var tokenText = usage.total_tokens != null ? "\n本次请求 Token：" + usage.total_tokens : "";
-        setStatus("连接成功 ✓\n示例翻译： " + (resp.sample || "") + tokenText, "ok");
+        setStatus("连接成功 ✓\n示例翻译： " + (resp.sample || "") + receiptText(), "ok");
       } else {
-        setStatus("连接失败：" + (resp.error || "未知错误"), "err");
+        setStatus("连接失败：" + (resp.error || "未知错误") + receiptText(), "err");
       }
     });
 
@@ -453,7 +509,7 @@
           var missing = Number(resp.missingUnits) || 0;
           var confirmed = window.confirm(
             "全轨尚有 " + missing + " 个字幕单元未翻译。\n\n" +
-            "继续会按最多 8 个单元/批请求翻译 API，并产生 Token 费用。是否开始？"
+            "继续会按字幕块（clip）逐块请求翻译 API，每块单元数不固定；分句、补译和重试可能增加请求并产生费用。是否开始？"
           );
           if (!confirmed) {
             setStatus("已取消：未启动任何全轨翻译请求", "");
@@ -468,8 +524,8 @@
             var usage = progress.usage || {};
             setStatus(
               "全轨翻译：" + progress.completedUnits + "/" + progress.totalUnits +
-              " 单元，批次 " + progress.completedBatches + "/" + progress.totalBatches +
-              "\n本次 Token：" + (usage.totalTokens || 0),
+              " 单元，字幕块 " + progress.completedBatches + "/" + progress.totalBatches +
+              "\n" + formatUsageInfo(usage, true),
               ""
             );
             if (progress.status === "completed") break;

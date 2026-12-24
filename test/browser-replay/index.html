@@ -128,7 +128,7 @@ Promise.resolve().then(()=>{
   }
   return spans;
  }
- Core.translateContextBlock=async opts=>{const call=calls++;report.events.push({type:'translation-start',call,t:performance.now()-report.startedAt,count:opts.cues.length,first:opts.cues[0]&&opts.cues[0].content,mode:'block'});if(scenario==='seek-race'&&call===0)setTimeout(()=>{v.currentTime=7.4},60);const delay=scenario==='full-srt-cancel'?900:(scenario==='block-long-fallback'?10000:(scenario==='disable-inflight'?900:(scenario==='config-race'?500:(scenario==='priority-overtake'?500:180))));await new Promise(r=>setTimeout(r,delay));if(opts.signal&&opts.signal.aborted){report.events.push({type:'translation-aborted',call,t:performance.now()-report.startedAt});throw new DOMException('Aborted','AbortError')}if(scenario==='block-failure'||scenario==='wait-deadlock')throw new Error('fixture block failure');const defaultLine=scenario==='config-race'?(opts.apiModel==='fixture-model-b'?'新模型译文':'旧模型译文'):'对应的完整译文';const map={"If you're a human person":"我先说明一点","one of those things you're going to want to do with":"这是我能找到的最便宜转接器","some regularity is boil water We do it for lots of reasons":"它仍顺利支持了通宵测试中的所有设备","from cooking to cleaning and disinfecting":"从烹饪到清洁和消毒"};const lines=opts.cues.map(c=>scenario==='config-race'?defaultLine:(map[c.content]||defaultLine));if(opts.onUsage)opts.onUsage({prompt_tokens:10,completion_tokens:4,total_tokens:14});if(!opts.cues.length){report.events.push({type:'translation-ready',call,t:performance.now()-report.startedAt,lines});return {segments:[],units:[]}}
+ Core.translateContextBlock=async opts=>{const call=calls++;report.events.push({type:'translation-start',call,t:performance.now()-report.startedAt,count:opts.cues.length,first:opts.cues[0]&&opts.cues[0].content,mode:'block'});if(scenario==='seek-race'&&call===0)setTimeout(()=>{v.currentTime=7.4},60);const delay=scenario==='full-srt-cancel'?900:(scenario==='block-long-fallback'?10000:(scenario==='disable-inflight'?900:(scenario==='config-race'?500:(scenario==='priority-overtake'?500:180))));await new Promise(r=>setTimeout(r,delay));if(opts.signal&&opts.signal.aborted){report.events.push({type:'translation-aborted',call,t:performance.now()-report.startedAt});throw new DOMException('Aborted','AbortError')}if(scenario==='block-failure'||scenario==='wait-deadlock')throw new Error('fixture block failure');const defaultLine=scenario==='config-race'?(opts.apiModel==='fixture-model-b'?'新模型译文':'旧模型译文'):'对应的完整译文';const map={"If you're a human person":"我先说明一点","one of those things you're going to want to do with":"这是我能找到的最便宜转接器","some regularity is boil water We do it for lots of reasons":"它仍顺利支持了通宵测试中的所有设备","from cooking to cleaning and disinfecting":"从烹饪到清洁和消毒"};const lines=opts.cues.map(c=>scenario==='config-race'?defaultLine:(map[c.content]||defaultLine));if(opts.onUsage)opts.onUsage({prompt_tokens:10,completion_tokens:4,total_tokens:14},'translation');if(!opts.cues.length){report.events.push({type:'translation-ready',call,t:performance.now()-report.startedAt,lines});return {segments:[],units:[]}}
   const timeline=Core.buildCanonicalTokenTimeline(opts.cues);
   const segments=fixtureSemanticSpans(timeline,opts.cues).map((span,index)=>{
    const source=Core.joinRestoredWords(timeline.tokens.slice(span.start,span.end).map(t=>t.text));
@@ -193,14 +193,11 @@ if(scenario==='spa-switch-stale'){setTimeout(()=>{
      capturePaint(phase);
      v.play();
     }
-    // Seek back from silence while paused. Wait for production seek debounce to repaint.
+    // Sample the paused landing synchronously: polling would conceal a blank first frame.
     v.pause();
     v.dispatchEvent(new Event('seeking'));
     v.currentTime=2;
     v.dispatchEvent(new Event('seeked'));
-    const deadline=performance.now()+1500;
-    while(!document.querySelector('.dualsub-renderer')?.dataset.unitId && performance.now()<deadline)
-     await new Promise(resolve=>setTimeout(resolve,20));
     capturePaint(phase+'-seek');
     v.play();
    }

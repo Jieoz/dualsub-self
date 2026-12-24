@@ -3,6 +3,7 @@ const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
 const Core = require("../core.js");
+const { planningTokens, planningCutIds } = require("./planning-wire.js");
 // 语料标注 → 每词边界标记："." 句界（词尾 .!?）、"|" 显示切、"" 无切。
 function corpusMarks(marked) {
   const marks = [];
@@ -31,7 +32,7 @@ function tokensOf(text) { return text.split(/\s+/).map((word, i) => ({ text: wor
         calls++;
         const body = JSON.parse(req.body), payload = JSON.parse(body.messages[1].content);
         return { choices: [{ message: { content: JSON.stringify({
-          semanticCutsAfter: payload.tokens.map(t => t.id).filter(id => globalSemanticCuts.has(id)),
+          semanticCutsAfter: planningTokens(payload).filter((t, i) => globalSemanticCuts.has("t" + i) && planningCutIds(payload).includes(t.id)).map(t => t.id),
         }) } }] };
       } }),
     });

@@ -18,6 +18,7 @@ const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
 const Core = require("../core.js");
+const { planningTokens, planningCutIds } = require("./planning-wire.js");
 
 function v8Screen(sourceFrom, sourceTo, text) { return { sourceFrom, sourceTo, text }; }
 function v8Segment(sourceFrom, sourceTo, text) { return { sourceFrom, sourceTo, screens: [v8Screen(sourceFrom, sourceTo, text)] }; }
@@ -26,25 +27,14 @@ const ROOT = path.join(__dirname, "..");
 function boundaryJson(requestOptions, cutIndexes) {
   const body = JSON.parse(requestOptions.body);
   const payload = JSON.parse(body.messages[1].content);
-  const cuts = (cutIndexes || []).map((index) => payload.tokens[index].id);
+  const cuts = (cutIndexes || []).map((index) => planningTokens(payload)[index].id);
   return JSON.stringify({ semanticCutsAfter: cuts });
 }
 function visualBoundaryJson(requestOptions) {
   const body = JSON.parse(requestOptions.body);
   const payload = JSON.parse(body.messages[1].content);
-  const groups = payload.groups || [];
-  const max = Number(payload.maxVisualWidth) || Core.SOURCE_DISPLAY_MAX_WIDTH;
-  const cuts = [];
-  let current = [];
-  for (let i = 0; i < groups.length; i++) {
-    const candidate = Core.joinRestoredWords(current.concat(groups[i].text));
-    if (current.length && Core.semanticDisplayWidth(candidate) > max) {
-      cuts.push(groups[i - 1].toId);
-      current = [groups[i].text];
-    } else {
-      current.push(groups[i].text);
-    }
-  }
+  assert.ok(payload.sourceText && planningCutIds(payload).length, "规划夹具必须含连续正文与合法候选切点");
+  // Deliberately propose no model cuts: these fixtures exercise production width fallback.
   return JSON.stringify({ semanticCutsAfter: [] });
 }
 function visualReplacementCues(tokens) {
@@ -349,8 +339,10 @@ asyncTest("真实长轨三特征回归门禁：多词 token + 无句末标点 + 
       calls++;
       const body = JSON.parse(req.body), payload = JSON.parse(body.messages[1].content);
       // 只在本块可见范围内回报属于全局切点的 token id(模拟真实分块行为)
-      const ids = new Set(payload.tokens.map((t) => t.id));
-      const semanticCuts = cutWordIndexes.map((i) => "t" + i).filter((id) => ids.has(id));
+      const local = planningTokens(payload);
+      const start = words.findIndex((_, i) => local.every((t, k) => words[i + k] === t.text));
+      assert.ok(start >= 0, "chunk 必须与原始词流连续对齐");
+      const semanticCuts = local.filter((t, i) => cutWordIndexes.includes(start + i) && planningCutIds(payload).includes(t.id)).map(t => t.id);
       return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ semanticCutsAfter: semanticCuts }) } }] }) };
     },
   });
@@ -471,14 +463,14 @@ asyncTest("semantic token ledger 允许在 ASR cue 内跨界并保持中英语�
       calls++;
       const payload = JSON.parse(JSON.parse(req.body).messages[1].content);
       if (Array.isArray(payload.tokens)) {
-        const ends = payload.groups.map((g) => g.toId);
+        const ends = planningCutIds(payload);
         const cuts = [ends[11], ends[36], ends[51]].filter(Boolean);
         return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ semanticCutsAfter: cuts }) } }] }) };
       }
       // 译文按实际语义单元生成，不写死条数：宽度兜底
       // (enforceSemanticTokenLimitMarks 同时守词数与视觉宽度) 会依据源文宽度决定
       // 最终切几刀，夹具写死 4 条就会在兜底行为正确变化时假失败。
-      return { ok: true, json: async () => ({ choices: [{ message: { content: translationCoverageJson(req, (unit, index) => "译文" + (index + 1)) } }] }) };
+      return { ok: true, json: async () => ({ choices: [{ message: { content: translationCoverageJson(req, (unit, index) => "完整译文" + (index + 1)) } }] }) };
     },
   });
   assert.ok(calls >= 2, "先恢复语义边界（含可能的定向补切），再对最终语义单元翻译");
@@ -597,8 +589,8 @@ test("translateContextBlock 整段投喂：模型看到完整语流而非逐 cue
       const body = JSON.parse(req.body); sent = JSON.parse(body.messages[1].content);
       if (sent.tokens) {
         // groups 现在是权威切点 id 列表，词面在 tokens 里（同一批词不再写两遍）。
-        const hit = sent.tokens.find((t) => t.text === "cue");
-        return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ semanticCutsAfter: hit && sent.groups.includes(hit.id) ? [hit.id] : [] }) } }] }) };
+        const hit = planningTokens(sent).find((t) => t.text === "cue");
+        return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ semanticCutsAfter: hit && planningCutIds(sent).includes(hit.id) ? [hit.id] : [] }) } }] }) };
       }
       return { ok: true, json: async () => ({ choices: [{ message: { content: translationCoverageJson(req, ["第一句译文", "第二句译文"]) } }] }) };
     },
@@ -630,10 +622,10 @@ test("block-v10 对多书写系统使用同一请求、parser 与时间物化路
         sent = JSON.parse(JSON.parse(req.body).messages[1].content);
         if (sent.tokens) {
           const lastWord = pair[0].trim().split(/\s+/).pop();
-          const hit = sent.tokens.find((t) => String(t.text).split(/\s+/).pop() === lastWord);
-          return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ semanticCutsAfter: hit && sent.groups.includes(hit.id) ? [hit.id] : [] }) } }] }) };
+          const hit = planningTokens(sent).find((t) => String(t.text).split(/\s+/).pop() === lastWord);
+          return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ semanticCutsAfter: hit && planningCutIds(sent).includes(hit.id) ? [hit.id] : [] }) } }] }) };
         }
-        return { ok: true, json: async () => ({ choices: [{ message: { content: translationCoverageJson(req, (unit) => /0\.1\s*mm/.test(unit.sourceText) ? "译文-偏差只有0.1毫米" : "译文-" + unit.unitId) } }] }) };
+        return { ok: true, json: async () => ({ choices: [{ message: { content: translationCoverageJson(req, (unit) => /0\.1\s*mm/.test(unit.sourceText) ? "译文-偏差只有0.1毫米" : "译文-" + unit.unitId + "完整") } }] }) };
       },
     });
     // 最后一次请求只翻译完整语义单元，原文仍逐单元完整保留。
@@ -2035,7 +2027,7 @@ test("孤屏合并：单字残片并入相邻屏，完整短句与长停顿不�
   const core = fs.readFileSync(path.join(__dirname, "..", "core.js"), "utf8");
   assert.strictEqual((core.match(/mergeOrphanUnits\(units, \{/g) || []).length, 2,
     "materialize 与 finalize 两条管线都必须接孤屏合并");
-  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v28", "旧缓存孤屏必须失效");
+  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v30", "旧缓存孤屏必须失效");
 });
 
 test("整句协议：单 piece 孤屏首轮带原因重试，完整短句豁免", async () => {
@@ -2058,14 +2050,14 @@ test("整句协议：单 piece 孤屏首轮带原因重试，完整短句豁免"
         return { ok: true, json: async () => ({ choices: [{ message: { content: c } }] }) }; } });
     return { out, sys };
   };
-  let r = await run([orphan, merged], pieces);
+  // The second request contains only the affected first sentence, remapped from u0.
+  const localMerged = { screens: [merged.screens[0]] };
+  let r = await run([orphan, localMerged], pieces);
   assert.strictEqual(r.sys.length, 2, "孤屏必须触发一次重试");
   assert.match(JSON.stringify(r.sys[1]), /残片/, "重试提示必须说明孤屏原因");
   assert.strictEqual(r.out.length, 2);
-  // 末轮照收：模型坚持孤屏也不整 clip 回退（finalize 层再兜底合并）
-  r = await run([orphan, orphan], pieces);
-  assert.strictEqual(r.sys.length, 2);
-  assert.strictEqual(r.out.length, 3, "末轮孤屏照收，不整 clip 失败");
+  // A single correction is the limit; it cannot bypass the same orphan validator.
+  await assert.rejects(run([orphan, { screens: orphan.screens.slice(0, 2) }], pieces), /screen coverage soft/);
   const locked = pieces.map(p=>({...p}));
   locked[0].content = "a perfectly good explanation of why this particular";
   r = await run([orphan, orphan], locked);
@@ -2107,7 +2099,7 @@ test("整句协议：覆盖多个词却只译出两个汉字时首轮带原因�
   assert.strictEqual(out[0].to, 1);
 });
 
-test("整句协议：超宽屏/文字远多于语音的屏首轮带原因重试，末轮照收不整 clip 回退", async () => {
+test("整句协议：超宽屏/文字远多于语音只纠正一次，仍违规拒绝提交", async () => {
   const pieces = [
     { content: "If it takes more than triple the energy", start: 0, end: 3000, tokenStart: 0, tokenEnd: 10, semanticGroupId: "sg0" },
     { content: "output", start: 3000, end: 3300, tokenStart: 10, tokenEnd: 11, semanticGroupId: "sg0" },
@@ -2121,8 +2113,8 @@ test("整句协议：超宽屏/文字远多于语音的屏首轮带原因重试�
     { from: "u0", to: "u1", text: "如果所需能量超过三倍" },
     { from: "u2", to: "u2", text: "才能跟1500瓦电水壶烧得一样快" } ] };
   const wide = { screens: [
-    { from: "u0", to: "u1", text: "如果所需能量超过一台1500瓦电水壶输出功率的整整三倍还多才行" },
-    { from: "u2", to: "u2", text: "才能达到相同的烧水时间" } ] };
+    { from: "u0", to: "u1", text: "如果所需能量超过这整台电水壶输出功率的整整三倍还多才行" },
+    { from: "u2", to: "u2", text: "才能跟1500瓦电水壶烧得一样快" } ] };
   const run = async (replies) => {
     const sys = [];
     const out = await Core.translateSentenceScreens({ pieces, apiBaseUrl: "http://mock/v1", apiKey: "k", apiModel: "m", maxVisualWidth: 32,
@@ -2137,8 +2129,7 @@ test("整句协议：超宽屏/文字远多于语音的屏首轮带原因重试�
   r = await run([wide, good]);
   assert.strictEqual(r.sys.length, 2, "超宽必须触发一次重试");
   assert.match(JSON.stringify(r.sys[1]), /超过 16 字/);
-  r = await run([bad, bad]);
-  assert.strictEqual(r.out.length, 3, "重试仍违规时照收，不让整 clip 回退英文");
+  await assert.rejects(run([bad, bad]), /文字远多于它覆盖的原文/, "重试仍违规时不得提交不合格屏");
   const lead = { screens: [
     { from: "u0", to: "u1", text: "如果所需能量超过一台" },
     { from: "u2", to: "u2", text: "的1500瓦电水壶三倍" } ] };
@@ -2146,13 +2137,122 @@ test("整句协议：超宽屏/文字远多于语音的屏首轮带原因重试�
   assert.strictEqual(r.sys.length, 2, "屏首「的」必须触发一次重试");
   assert.match(JSON.stringify(r.sys[1]), /以「的」开头/);
   const dup = { screens: [
-    { from: "u0", to: "u1", text: "但所需能量是1500瓦电水壶的三倍" },
-    { from: "u2", to: "u2", text: "1500瓦电水壶的三倍才烧得一样快" } ] };
+    { from: "u0", to: "u1", text: "但所需能量超过三倍" },
+    { from: "u2", to: "u2", text: "所需能量超过1500瓦电壶三倍" } ] };
   r = await run([dup, good]);
   assert.strictEqual(r.sys.length, 2, "相邻屏重复 ≥6 字必须触发一次重试");
-  assert.match(JSON.stringify(r.sys[1]), /重复了「1500瓦电水壶的三倍」/);
+  assert.match(JSON.stringify(r.sys[1]), /重复了「所需能量超过」/, "数量归属合格后仍须独立检查相邻内容重复");
   r = await run([good]);
   assert.strictEqual(r.sys.length, 1, "合格输出不得多发请求");
+});
+
+test("整句协议：原文自身重复时，忠实译文跨屏重复不触发串话重试", async () => {
+  // 真机 16.5s：原文两次 "firing when you see this 3"，两屏译文都含「看到这个3时…」；
+  // 旧检查只认「整块重来」，run 0 第 2 次回答因串话被拒，整段重试 6 轮。
+  const pieces = [
+    {
+      "content": "crazy it is that brains can do this so effortlessly",
+      "start": 16559,
+      "end": 18960,
+      "tokenStart": 0,
+      "tokenEnd": 10,
+      "semanticGroupId": "sg0"
+    },
+    {
+      "content": "I mean this this and this are also recognizable as 3s",
+      "start": 19700,
+      "end": 22962,
+      "tokenStart": 10,
+      "tokenEnd": 21,
+      "semanticGroupId": "sg0"
+    },
+    {
+      "content": "even though the specific values of each",
+      "start": 22962,
+      "end": 25251,
+      "tokenStart": 21,
+      "tokenEnd": 28,
+      "semanticGroupId": "sg0"
+    },
+    {
+      "content": "pixel is very different from one",
+      "start": 25251,
+      "end": 27213,
+      "tokenStart": 28,
+      "tokenEnd": 34,
+      "semanticGroupId": "sg0"
+    },
+    {
+      "content": "image to the next",
+      "start": 27213,
+      "end": 28320,
+      "tokenStart": 34,
+      "tokenEnd": 38,
+      "semanticGroupId": "sg0"
+    },
+    {
+      "content": "The particular light-sensitive cells in your",
+      "start": 28900,
+      "end": 30924,
+      "tokenStart": 38,
+      "tokenEnd": 44,
+      "semanticGroupId": "sg0"
+    },
+    {
+      "content": "eye that are firing when you",
+      "start": 30924,
+      "end": 32948,
+      "tokenStart": 44,
+      "tokenEnd": 50,
+      "semanticGroupId": "sg0"
+    },
+    {
+      "content": "see this 3 are very different from the",
+      "start": 32948,
+      "end": 35077,
+      "tokenStart": 50,
+      "tokenEnd": 58,
+      "semanticGroupId": "sg0"
+    },
+    {
+      "content": "ones firing when you see this 3",
+      "start": 35077,
+      "end": 36940,
+      "tokenStart": 58,
+      "tokenEnd": 65,
+      "semanticGroupId": "sg0"
+    },
+    {
+      "content": "But something in that crazy-smart visual cortex",
+      "start": 37520,
+      "end": 40331,
+      "tokenStart": 65,
+      "tokenEnd": 72,
+      "semanticGroupId": "sg0"
+    },
+    {
+      "content": "of yours resolves these as representing",
+      "start": 40331,
+      "end": 42740,
+      "tokenStart": 72,
+      "tokenEnd": 78,
+      "semanticGroupId": "sg0"
+    },
+    {
+      "content": "the same idea while at the same time",
+      "start": 42740,
+      "end": 45460,
+      "tokenStart": 78,
+      "tokenEnd": 86,
+      "semanticGroupId": "sg0"
+    }
+  ];
+  const reply = "{\"screens\":[{\"from\":\"u0\",\"text\":\"大脑竟能如此轻松地做到这一点，真不可思议\"},{\"from\":\"u1\",\"text\":\"我的意思是，这个、这个和这个也都能被认作3\"},{\"from\":\"u2\",\"text\":\"尽管每个图像中各个\"},{\"from\":\"u3\",\"to\":\"u4\",\"text\":\"像素的具体数值都大不相同\"},{\"from\":\"u5\",\"text\":\"你眼中特定的感光细胞\"},{\"from\":\"u6\",\"text\":\"在你看到这个3时被激活\"},{\"from\":\"u7\",\"text\":\"和你看到这个3时被激活的细胞大不相同\"},{\"from\":\"u8\",\"text\":\"你看到这个3时被激活的细胞也不一样\"},{\"from\":\"u9\",\"text\":\"但你那聪明得不可思议的视觉皮层中\"},{\"from\":\"u10\",\"text\":\"有些东西会把它们识别为\"},{\"from\":\"u11\",\"text\":\"同一个概念，同时又\"}]}";
+  const sys = [];
+  const out = await Core.translateSentenceScreens({ pieces, apiBaseUrl: "http://mock/v1", apiKey: "k", apiModel: "m", maxVisualWidth: 48,
+    fetchImpl: async (_u, req) => { sys.push(JSON.parse(req.body)); return { ok: true, json: async () => ({ choices: [{ message: { content: reply } }] }) }; } });
+  assert.strictEqual(sys.length, 1, "原文重复不得逼模型改写");
+  assert.ok(out.length >= 9);
 });
 
 test("lenient 降级留下的覆盖洞必须内核自愈补翻（真机 0.4.17 clip 48-78s 三处落洞）", async () => {
@@ -2321,9 +2421,9 @@ test("整句翻译：模型可把多个英文 piece 合成一屏，中文不再�
     fetchImpl: async (_url, req) => {
       sent = JSON.parse(JSON.parse(req.body).messages[1].content);
       if (sent.tokens) {
-        const cut = sent.tokens.find(t => t.text === "electric");
-        assert.ok(sent.groups.includes(cut.id));
-        return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ semanticCutsAfter: [sent.tokens.find(t => t.text === "gusto").id, cut.id] }) } }] }) };
+        const cut = planningTokens(sent).find(t => t.text === "electric");
+        assert.ok(planningCutIds(sent).includes(cut.id));
+        return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ semanticCutsAfter: [planningTokens(sent).find(t => t.text === "gusto").id, cut.id] }) } }] }) };
       }
       const ids = sent.sentences.flat().map((p) => p.id);
       return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ screens: [{ from: ids[0], to: ids[0], text: "供电能力太弱" },{ from: ids[1], to: ids.at(-1), text: "用电热水壶不划算" }] }) } }] }) };
@@ -2417,7 +2517,7 @@ test("parseScreenCoverageResponse 结构缺口降级补空屏，不再连坐整�
 });
 
 test("提示词改变显示形态必须伴随缓存契约升版", () => {
-  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v28");
+  assert.strictEqual(Core.BLOCK_CONTRACT_VERSION, "block-v30");
   assert.ok(!/每屏译文以句号/.test(Core.DEFAULT_SYSTEM_PROMPT), "提示词不得同时要求写句号又禁止句号");
   // 2026-10-01 真轨：示例里把 "I could get my hands on" 写成「烧水的速度还比炉灶快得多」，
   // 等于教模型臆造；ds-40-r1001 出现「也就是在北美这边」「至于测试结果，稍后再看」。
@@ -5441,6 +5541,13 @@ test("buildSrt：兼容 isolated.js 的 start/end 命名", () => {
   passed += await require("./readability-quality.test.js")();
   passed += await require("./sentence-grouping.test.js")();
   passed += await require("./quantity.test.js")();
+  passed += await require("./compact-planning.test.js").verify();
+  passed += await require("./usage-receipts.test.js")();
+  // The native runner owns the TAP suites and their counts. A failure in
+  // either must fail this entry point before it prints a green summary.
+  require("node:child_process").execFileSync(process.execPath, ["--test",
+    "test/targeted-repair.test.js", "test/cache-completeness.test.js", "test/transcript-recovery.test.js"],
+    { cwd: ROOT, stdio: "inherit" });
   const waitLifecycle = require("./wait-lifecycle.test.js");
   passed += waitLifecycle.total - waitLifecycle.failed;
   failed += waitLifecycle.failed;
