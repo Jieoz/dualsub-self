@@ -266,10 +266,10 @@
         <summary>加载与节奏</summary>
         <div class="body">
           <div class="inline"><input type="checkbox" id="showLoading" /><label for="showLoading">译文未到时显示"翻译中…"</label></div>
-          <div class="inline"><input type="checkbox" id="waitForFirstTranslation" /><label for="waitForFirstTranslation">首包未就绪时短暂暂停播放</label></div>
+          <div class="inline"><input type="checkbox" id="waitForFirstTranslation" /><label for="waitForFirstTranslation">开播或跳转后等待首段译文</label></div>
           <label for="tailTrimMs">句间空隙 (ms)</label>
           <input type="number" id="tailTrimMs" min="0" max="500" />
-          <div class="hint">句间空隙为连续语流相邻句之间的视觉断点，0 = 关闭（消除字幕墙）。首包暂停在就绪或超时后自动继续播放。</div>
+          <div class="hint">句间空隙为连续语流相邻句之间的视觉断点，0 = 关闭（消除字幕墙）。播放中跳到未译段时也会等候，最多 30 秒。手动播放可跳过等待。</div>
         </div>
       </details>
 

@@ -91,6 +91,24 @@ test("empty middle translation never reaches cache/done/progress; later preparat
   assert.deepEqual(JSON.parse(JSON.stringify(cached.units)),f.state.clipUnits[0]);
 });
 
+test("the installed cache key skips a valid signed v30 entry and reuses its v31 replacement",async()=>{
+  const f=fixture();
+  vm.runInContext(section("function clipCueFingerprint(", "function translationIdentitySnapshot(") +
+    section("function clipCacheKey(", "function readCacheEntry("),f.ctx);
+  const current=f.ctx.Core.BLOCK_CONTRACT_VERSION;
+  f.ctx.Core.BLOCK_CONTRACT_VERSION="block-v30";
+  const oldKey=PREFIX+f.ctx.clipCacheKey(f.clip,"block",f.config);
+  f.data[oldKey]={segments:f.valid().segments};
+  assert.ok(await f.ctx.readVerifiedClipCache(f.clip,"block",f.config,1));
+  f.ctx.Core.BLOCK_CONTRACT_VERSION=current;
+  assert.equal(await f.ctx.readVerifiedClipCache(f.clip,"block",f.config,1),null);
+  const result=await f.ctx.loadOrTranslateClip(f.clip,"block",20);
+  assert.equal(f.sent(),1);
+  const warm=await f.ctx.loadOrTranslateClip(f.clip,"block",20);
+  assert.equal(warm.fromCache,true); assert.equal(f.sent(),1);
+  assert.deepEqual(warm.units,result.units); assert.ok(f.data[oldKey]);
+});
+
 test("signed bad caches reject empty middle, empty tail and missing spans individually, then recover",async()=>{
   for(const fault of ["empty-middle","empty-tail","missing-middle","missing-tail","malformed"]) {
     const f=fixture(), bad=f.valid();

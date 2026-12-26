@@ -226,6 +226,64 @@ function trackChange() {
     assert.equal(f.timers.size,0);
   }
 }
+function pendingTrackWait() {
+  for(const mode of ['late','cap','gesture','chinese','missing','skip','empty','disabled']) {
+    const f=waitFixture(),{context:c,state:s,old:v}=f;let loads=0;
+    Object.assign(s,{clips:[],cues:[],videoId:'current',skippedChineseTracks:{},timelineEpoch:0});
+    Object.assign(c,{Core:{...Core,validateTrackManifest:m=>m},currentPageVideoId:()=>s.videoId,
+      SITE:{id:'youtube'},invalidateRuntimeRequests(){},notifyPopupTracks(){},pickTrack:Core.pickTrack,
+      playerEl:()=>({classList:{contains:()=>false}}),loadTrack:t=>{assert.ok(t.url);loads++;}});
+    c.config.sourceLang=mode==='missing'?'fr':'auto';c.config.enabled=mode!=='disabled';
+    vm.runInContext(productionFunction('manifestIdentity','function resetForNewVideo')+
+      productionFunction('playerShowingAd','function onSeeked'),c);
+    const lang=mode==='chinese'?'zh':'en', track={pending:true,code:lang,languageCode:lang,kind:'',url:null};
+    if(mode==='skip')s.skippedChineseTracks[c.trackIdentity(track)]=true;
+    const manifest={videoId:s.videoId,files:mode==='empty'?[]:[track]};
+    c.onManifest(manifest);assert.equal(loads,0);assert.equal(track.pending,true);
+    if(!['late','cap','gesture'].includes(mode)){assert.equal(v.pauses,0,mode);continue;}
+    assert.equal(v.paused,true,'metadata arrived while the video was already playing');
+    f.advance(9200);c.onManifest(manifest);assert.equal(s.waitPausedAt,1);
+    if(mode==='cap')f.advance(20800);
+    if(mode==='gesture'){c.markUserPlayIntent();v.play();}
+    c.onManifest({...manifest,files:[{...track,pending:false,url:'fixture'}]});assert.equal(loads,1);
+    s.clips=[{}];c.maybePauseForFirstTranslation(0);
+    if(mode==='late'){assert.equal(s.waitPausedAt,1);assert.equal(v.plays,0);f.advance(20800);}
+    assert.equal(v.paused,false);assert.equal(f.timers.size,0);assert.equal(v.plays,1);
+  }
+}
+function initialTrackWait() {
+  for (const mode of ['late','expired','manual','no-track','paused','ad','hidden','off','missing','other']) {
+    const f=waitFixture(mode==='paused'), {context:c,state:s,old:v}=f;
+    s.videoId='current';s.timelineEpoch=0;s.activeTrack=null;
+    Object.assign(c,{SITE:{id:mode==='other'?'netflix':'youtube'},invalidateRuntimeRequests(){},loadTrack(){},
+      playerEl:()=>({classList:{contains:()=>mode==='ad'}}),chrome:{runtime:{sendMessage(){}}},console:{warn(){}}});
+    c.document.hidden=mode==='hidden';c.config.waitForFirstTranslation=mode!=='off';
+    if(mode==='missing')c.config.apiKey='';
+    vm.runInContext(productionFunction('trackIdentity','function onManifest')+
+      productionFunction('switchTrack','function resetForNewVideo')+
+      productionFunction('reportTrackFailure','function clearTrackRetryTimer')+
+      productionFunction('playerShowingAd','function onSeeked'),c);
+    c.switchTrack({url:'fixture',languageCode:'en'});
+    if(['ad','hidden','off','missing','other'].includes(mode)){
+      assert.equal(v.pauses,0,mode);assert.equal(f.timers.size,0,mode);continue;
+    }
+    assert.equal(v.paused,true,mode+': the source fetch ran with no playback guard');
+    assert.ok(s.waitPausedAt!=null);f.advance(9500);
+    if(mode==='manual'){c.markUserPlayIntent();v.play();}
+    c.switchTrack({url:'rotated',languageCode:'en'});
+    if(mode!=='manual')assert.equal(s.waitPausedAt,1,'URL rotation renewed the guard');
+    if(mode==='no-track')c.reportTrackFailure('empty');
+    if(mode==='expired'){f.advance(20499);assert.equal(v.paused,true);f.advance(1);}
+    if(['manual','expired','no-track'].includes(mode)){
+      assert.equal(v.paused,false);assert.equal(f.timers.size,0);assert.ok(s.firstClipReady);continue;
+    }
+    s.clips=[{},{}];c.maybePauseForFirstTranslation(0);
+    assert.equal(s.waitPausedAt,1,'subtitle fetch renewed the cap');
+    s.clipUnits[0]=[{}];c.maybeResumeAfterFirstTranslation(0);assert.equal(v.paused,true);
+    s.clipUnits[1]=[{}];c.maybeResumeAfterFirstTranslation(1);assert.equal(v.paused,mode==='paused');
+    assert.equal(f.timers.size,0);
+  }
+}
 async function transcriptWheel() {
   for (const trusted of [true,false]) {
     let closed=0,opened=0,visible=false;
@@ -252,6 +310,8 @@ async function verify(only) {
     ["seek in source silence prioritizes upcoming clip", seekGap], ["readability preserves real source silence on fresh/cache/shared paths", preserveSilence],
     ["disable waiting removes guard and releases only owned playback", disableWaiting],
     ["replacement waiting binds pause ownership to the actual video", replacementWaiting],
+    ["YouTube pending metadata can guard playback but cannot authorize a track fetch", pendingTrackWait],
+    ["YouTube source loading shares a deadline with first translation", initialTrackWait],
     ["trusted wheel takes ownership of transcript panel", transcriptWheel],
     ["track switch and navigation release old wait ownership", trackChange],
     ["playback intent belongs to trusted player gestures", playIntent]];

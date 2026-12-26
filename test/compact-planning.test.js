@@ -19,6 +19,26 @@ async function restore(tokens, cuts = [], opts = {}) {
 
 async function verify() {
   const cases = [
+    ["screen-path refinement shortens IDs, validates group ends and keeps custom prompts intact", async () => {
+      const tokens=timed("Every available sensor shows 12 watts until the device is ready to record another complete series of readings today".split(" ")).map(t=>({...t, tokenId:t.id}));
+      const marks=tokens.map(()=>"");
+      const groups=Core.semanticPlanningGroups(tokens).groups;
+      const run=async (id,opts={})=>{
+        let sent,err;
+        const result=await Core.refineOversizedSemanticUnits(tokens,marks,{...options,semanticOnly:true,...opts,
+          onRefineFailure:e=>err=e,fetchImpl:async (_,req)=>{
+            sent=JSON.parse(req.body).messages;return reply({semanticCutsAfter:[id]});
+          }});
+        return {result,err,body:JSON.parse(sent[1].content),sys:sent[0].content};
+      };
+      const a=await run('g5');assert.equal(a.err,undefined);
+      assert.deepEqual(a.body.groups,groups.map(g=>({toId:'g'+(g.tokenEnd-1),text:g.text})));
+      assert.deepEqual(a.result,marks.map((_,i)=>i===5?'.':''));
+      const bad=await run('g4');assert.match(bad.err,/unknown/);assert.deepEqual(bad.result,marks);
+      const b=await run(tokens[5].id,{refineSystemPrompt:'use canonical IDs'});
+      assert.equal(b.sys,'use canonical IDs');assert.deepEqual(b.result,a.result);
+      assert.deepEqual(b.body.groups,groups.map(({fromId,toId,text})=>({fromId,toId,text})));
+    }],
     ["a standalone digit may finish a clause without swallowing the next predicate",async()=>{
       const words = ["this","3","are","different","between","0","and","1","It's","not","this","3","But","28","pixels","and","3","seconds"];
       const tokens = timed(words); tokens[7].sourceCueEnd = tokens[11].sourceCueEnd = true;

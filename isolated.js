@@ -120,6 +120,7 @@
     waitPausedAt: null, // 等待起点，与是否由扩展暂停（waitPausedByUs）独立
     waitTimer: null,
     firstClipReady: false,
+    pendingTrackWait: false,
     waitGateClipIdx: 0,
     userPlayIntentAt: null,
     waitPauseHoldTimer: null,
@@ -524,6 +525,16 @@
       if (state.activeTrack || state.renderUnits.length || state.cues.length) {
         resetForNewVideo();
       }
+      // 只有语言元数据时可开始等待，但绝不把预选结果交给下载路径。
+      if (!state.pendingTrackWait && SITE.id === "youtube" && state.tracks.some(function (t) { return t.pending; })) {
+        var language = pickTrack(state.tracks.map(function (t) {
+          return { code: t.code, kind: t.kind, languageCode: t.languageCode };
+        }), config.sourceLang);
+        if (language && !state.skippedChineseTracks[trackIdentity(language)]) {
+          resetTrackWait(true);
+          state.pendingTrackWait = state.waitPausedAt != null;
+        }
+      }
       return;
     }
     if (state.activeTrack && state.activeTrack.url === track.url) {
@@ -534,6 +545,8 @@
 
   function switchTrack(track) {
     if (!track || !track.url) return;
+    var firstTrack = !state.activeTrack && state.videoId;
+    var refreshing = state.activeTrack && !state.clips.length && trackIdentity(track) === trackIdentity(state.activeTrack);
     invalidateRuntimeRequests();
     state.timelineEpoch++;
     clearTrackRetryTimer();
@@ -552,11 +565,28 @@
     state.clipInflight = {};
     state.lastHitCueIdx = -1;
     clearRenderer();
-    if (state.waitPausedAt != null) releaseWaitPause();
+    if (!refreshing && !state.pendingTrackWait) resetTrackWait(firstTrack);
+    state.pendingTrackWait = false;
     loadTrack(track);
   }
 
+  function resetTrackWait(firstTrack) {
+    // 换签和空轨重试不重置首译等待，也不夺回已手动放行的播放权。
+    if (state.waitPausedAt != null) releaseWaitPause();
+    state.firstClipReady = false;
+    if (firstTrack && SITE.id === "youtube" && config.enabled && config.waitForFirstTranslation &&
+        config.apiBaseUrl && config.apiKey && config.apiModel && !state.accessError && !document.hidden && !playerShowingAd(playerEl())) {
+      var v = videoEl();
+      if (v && !v.ended) {
+        bindVideo();
+        // 有轨道但尚无时间轴。下载、解析和首译共用一个截止时间。
+        beginWait(-1);
+      }
+    }
+  }
+
   function resetForNewVideo() {
+    state.pendingTrackWait = false;
     invalidateRuntimeRequests();
     state.timelineEpoch++;
     state.activeTrack = null;
@@ -760,7 +790,6 @@
         loadTrack(track, attempt + 1, recovery);
       }, delay);
     }
-    state.firstClipReady = false;
     clearTrackRetryTimer();
     var requestContext = beginRuntimeRequest();
     try {
@@ -854,6 +883,7 @@
    * 一行 console.warn,用户无从判断是扩展坏了还是网络问题。
    */
   function reportTrackFailure(reason) {
+    if (state.waitPausedAt != null) releaseWaitPause();
     state.trackFailure = { reason: String(reason || "未知原因"), at: Date.now() };
     console.warn("[dualsub] 字幕轨加载失败,重试已用尽:", state.trackFailure.reason);
     try {
@@ -1163,7 +1193,6 @@
     state.clipRevived = {};
     state.clipInflight = {};
     state.lastHitCueIdx = -1;
-    state.firstClipReady = false;
     sendToPeer("manifest-ack", { videoId: state.videoId }); // 让 main.js 停止重发
     rebuildRenderTimeline();
     ensureRenderer();
@@ -1289,6 +1318,7 @@
       }
       if (state.seeking) { scheduleWaitDeadline(); return; }
       var gate = state.waitGateClipIdx;
+      if (gate < 0) { scheduleWaitDeadline(); return; }
       if (waitGateReady(gate)) {
         maybeResumeAfterFirstTranslation(gate);
         return;
@@ -1309,6 +1339,11 @@
       maybeResumeAfterFirstTranslation(clipIdx);
       return;
     }
+    beginWait(clipIdx);
+  }
+
+  function beginWait(clipIdx) {
+    state.waitGateClipIdx = clipIdx;
     if (state.waitPausedAt == null) state.waitPausedAt = Date.now();
     if (state.waitTimer == null) scheduleWaitDeadline();
     installWaitPauseGuard();
@@ -2251,7 +2286,8 @@
 
     if (continueWait) {
       state.waitPausedAt = waitStartedAt;
-      maybePauseForFirstTranslation(clipIdxAt(currentTimeMs()));
+      if (!state.clips.length) beginWait(-1);
+      else maybePauseForFirstTranslation(clipIdxAt(currentTimeMs()));
     }
     syncLoops();
     onRenderTick(); // 立即渲染一帧（暂停在某处加载时也能先显原文）
@@ -2266,15 +2302,30 @@
     state.lastHitCueIdx = -1;
     if (typeof setRendererText === "function") setRendererText("", "", false);
   }
+  function playerShowingAd(player) {
+    var classes = (player || state.renderer?.parentElement)?.classList;
+    return classes && (classes.contains("ad-showing") || classes.contains("ad-interrupting"));
+  }
   function onSeeked() {
     if (state.seekTimer != null) clearTimeout(state.seekTimer);
+    // 等待期间手动播放或到达上限后，不让同一次拖动的延迟回调重新夺回播放权。
+    var newLanding = state.seeking && state.firstClipReady && state.waitPausedAt == null;
     // 只防抖等待门和预取。seeked 已有落点时钟，已译屏不必等这个定时器。
     var timer = state.seekTimer = setTimeout(function () {
       if (state.seekTimer !== timer) return;
       state.seekTimer = null;
       state.seeking = false;
       var ms = currentTimeMs();
-      if (!state.firstClipReady && state.waitPausedAt != null) maybePauseForFirstTranslation(clipIdxAt(ms));
+      var idx = clipIdxAt(ms), v = state.videoEl;
+      // 只为播放中跨段跳到未翻译的内容重用首译等待。命中落点就播，不等后段。
+      if (newLanding && state.firstClipReady && config.enabled && config.waitForFirstTranslation &&
+          v && !v.paused && !v.ended && !document.hidden && !playerShowingAd() &&
+          state.segmentationMode !== "fallback" && !state.accessError && config.apiBaseUrl && config.apiModel && config.apiKey &&
+          idx >= 0 && idx !== state.currentClipIdx && ms < state.clips[idx].endMs &&
+          !state.clipUnits[idx]?.length && state.clipState[idx] !== "failed") {
+        state.firstClipReady = false;
+        maybePauseForFirstTranslation(idx);
+      } else if (!state.firstClipReady && state.waitPausedAt != null) maybePauseForFirstTranslation(idx);
       prefetchAround(ms, true, true); // 仅目标块有一次跳过冷却的机会
       requestRender();
       syncLoops();
@@ -2330,8 +2381,7 @@
     var ms = currentTimeMs();
 
     // 二分 + 上次命中提示：在渲染时间轴(renderUnits)上查当前行，大多数相邻 tick O(1)
-    var classes = state.renderer.parentElement?.classList;
-    var ad = classes && (classes.contains("ad-showing") || classes.contains("ad-interrupting"));
+    var ad = playerShowingAd();
     var unitIdx = ad ? -1 : Core.findCueIndexAt(state.renderUnits, ms, state.lastHitCueIdx);
     // 防抖中只显示当前时钟命中的已译屏；越过屏尾进入冷区时也要清屏。
     if (state.seeking && unitIdx !== -1 && !state.renderUnits[unitIdx].translation) unitIdx = -1;
@@ -2459,6 +2509,7 @@
     state.videoEl = null;
     state.lastHitCueIdx = -1;
     if (full) {
+      state.pendingTrackWait = false;
       clearRenderer();
       restoreNativeCaptions();
       lastRenderedKey = "";
