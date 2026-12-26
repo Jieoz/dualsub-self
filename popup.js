@@ -18,11 +18,14 @@
   var DEFAULT_CONFIG = Core.DEFAULT_CONFIG || {};
 
   // 表单字段 id 列表（与 DEFAULT_CONFIG 对应）
-  var TEXT_FIELDS = ["apiBaseUrl", "apiKey", "apiModel", "apiUserAgent", "apiOriginator", "targetLang", "fontFamily"];
-  var NUM_FIELDS = ["fontSize", "bottomOffset", "tailTrimMs"];
-  var COLOR_FIELDS = ["fontColor", "transColor", "strokeColor"];
-  var BOOL_FIELDS = ["enabled", "background", "transOnTop", "showOriginal", "showLoading", "waitForFirstTranslation"];
-  var SELECT_FIELDS = ["apiMode", "sourceLang", "fontWeight", "shadowStrength"];
+  var TEXT_FIELDS = ["apiBaseUrl", "apiKey", "apiModel", "apiUserAgent", "apiOriginator", "targetLang", "fontFamily", "transFontFamily"];
+  var NUM_FIELDS = ["fontSize", "transFontSize", "bottomOffset", "tailTrimMs", "lineGap", "shadowOpacity", "backgroundOpacity"];
+  var COLOR_FIELDS = ["fontColor", "transColor", "strokeColor", "shadowColor", "backgroundColor"];
+  var BOOL_FIELDS = ["enabled", "background", "transOnTop", "showOriginal", "showLoading", "waitForFirstTranslation", "hideNativeCaptions"];
+  var SELECT_FIELDS = ["apiMode", "sourceLang", "fontWeight", "transFontWeight", "shadowStrength"];
+  var APPEARANCE_FIELDS = ["fontFamily", "transFontFamily", "fontWeight", "transFontWeight", "fontSize", "transFontSize",
+    "fontColor", "transColor", "bottomOffset", "lineGap", "strokeWidth", "strokeColor", "shadowStrength", "shadowColor",
+    "shadowOpacity", "background", "backgroundColor", "backgroundOpacity", "showOriginal", "transOnTop", "hideNativeCaptions"];
   // strokeWidth 是 0–3 的小数滑块，单独处理（NUM_FIELDS 走 parseInt 会截断小数）。
 
   function $(id) {
@@ -176,7 +179,7 @@
       $(id).value = normColor(config[id], dflt);
     });
     NUM_FIELDS.forEach(function (id) {
-      if ($(id) && config[id] != null) $(id).value = config[id];
+      if ($(id) && config[id] != null) $(id).value = id === "transFontSize" && !config[id] ? "" : config[id];
     });
     BOOL_FIELDS.forEach(function (id) {
       if ($(id)) $(id).checked = !!config[id];
@@ -189,17 +192,25 @@
     }
     // 固定选项的下拉（如 fontWeight / shadowStrength）：直接按值选中
     if ($("apiMode")) trySetSelect("apiMode", config.apiMode || "auto");
-    if ($("shadowStrength") && config.shadowStrength != null) {
-      trySetSelect("shadowStrength", String(config.shadowStrength));
-    }
-    if ($("fontWeight") && config.fontWeight != null) {
-      trySetSelect("fontWeight", String(config.fontWeight));
-    }
+    ["fontWeight", "transFontWeight", "shadowStrength"].forEach(function (id) {
+      if (config[id] != null) trySetSelect(id, String(config[id]));
+    });
     if ($("sourceLang") && config.sourceLang != null) {
       // 选项可能还没填充，先记下来，填充轨道后再设
       $("sourceLang").dataset.want = config.sourceLang;
       trySetSelect("sourceLang", config.sourceLang);
     }
+    renderPreview();
+  }
+
+  function renderPreview() {
+    var config = readForm();
+    var styles = Core.subtitleStyles(config, 360);
+    Object.assign($("subtitlePreview").style, styles.container);
+    Object.assign($("previewOrig").style, styles.orig);
+    Object.assign($("previewTrans").style, styles.trans);
+    $("previewOrig").hidden = !config.showOriginal;
+    $("previewTrans").style.order = config.transOnTop ? "-1" : "1";
   }
 
   /** 颜色规整：优先用 Core.normalizeColor，无 Core 时本地兜底 */
@@ -274,7 +285,7 @@
       if (sw > 3) sw = 3;
       c.strokeWidth = sw;
     }
-    return c;
+    return Object.assign(c, Core.normalizeAppearance(c));
   }
 
   /* ---------------- 初始化 ---------------- */
@@ -349,6 +360,31 @@
 
   document.addEventListener("DOMContentLoaded", function () {
     init();
+
+    if ($("resetAppearanceBtn")) {
+      $("resetAppearanceBtn").addEventListener("click", function () {
+        var defaults = {};
+        APPEARANCE_FIELDS.forEach(function (id) {
+          if (id in DEFAULT_CONFIG) defaults[id] = DEFAULT_CONFIG[id];
+        });
+        fillForm(Object.assign(readForm(), defaults));
+        setStatus("已恢复默认外观，点「保存设置」生效。", "");
+      });
+    }
+
+    function onAppearanceInput(event) {
+      renderPreview();
+      // 首屏只露出字号时，首次调节后让预览一起进入可视区。
+      if (event.target === $("fontSize") || event.target === $("transFontSize")) {
+        $("subtitlePreview").scrollIntoView({block: "nearest"});
+      }
+    }
+    ["appearance", "appearanceAdvanced"].forEach(function (id) {
+      if ($(id)) {
+        $(id).addEventListener("input", onAppearanceInput);
+        $(id).addEventListener("change", onAppearanceInput);
+      }
+    });
 
     // 描边粗细滑块拖动时实时更新旁边数值文本
     if ($("strokeWidth")) {

@@ -1871,6 +1871,11 @@
     //               实际渲染字号随播放器高度由 computeFontPx 同比缩放（全屏放大、退出缩小）。
     fontWeight: "500", // 字重："400"|"500"|"600"|"700"… 直接写入 CSS font-weight。
     fontFamily: "", // 字体族：空 = 用扩展内置默认族；否则整串写入 CSS font-family（仅本地/系统字体，不远程加载）。
+    transFontFamily: "", // 译文三个空值（字号 0）跟随原文，兼容单套字体的旧配置
+    transFontWeight: "",
+    transFontSize: 0,
+    lineGap: 2,
+    hideNativeCaptions: true,
     bottomOffset: 90, // px，距播放器底部
     fontColor: "#ffffff",
     transColor: "#7fdfff", // 译文颜色
@@ -1879,7 +1884,11 @@
     strokeWidth: 1.2, // px，描边粗细（范围 0–3，0=无描边）。0 即关闭描边，无需 class 开关
     strokeColor: "#000000", // 描边颜色
     shadowStrength: "medium", // 阴影强度："none"|"weak"|"medium"|"strong"
+    shadowColor: "#000000",
+    shadowOpacity: 100,
     background: false, // 背景框
+    backgroundColor: "#000000",
+    backgroundOpacity: 60,
     transOnTop: true, // true=译文在上，原文在下
     showOriginal: true, // 是否显示原文行
     showLoading: true, // 译文未到时显示轻量"翻译中…"指示（false=只显原文）
@@ -1927,7 +1936,7 @@
   /** 把 shadowStrength 取值映射到 text-shadow 串；非法值回落 medium。 */
   function shadowCss(strength) {
     var k = String(strength == null ? "" : strength).trim().toLowerCase();
-    return SHADOW_PRESETS[k] != null ? SHADOW_PRESETS[k] : SHADOW_PRESETS.medium;
+    return Object.prototype.hasOwnProperty.call(SHADOW_PRESETS, k) ? SHADOW_PRESETS[k] : SHADOW_PRESETS.medium;
   }
 
   /** 规整描边粗细：0–3 的有限数；非法回落 fallback；负数夹到 0、超 3 夹到 3。 */
@@ -1963,16 +1972,66 @@
     // 直接丢弃旧值：把 8000 当检查间隔用会白等一轮，而它作为上限本就是错的。
     delete c.waitForFirstTranslationMs;
     c.targetLang = normalizeTargetLang(c.targetLang) || DEFAULT_CONFIG.targetLang;
-    if (c.strokeWidth == null) {
-      // 旧 stroke 显式 false → 无描边(0)；否则用默认粗细
-      c.strokeWidth = c.stroke === false ? 0 : DEFAULT_CONFIG.strokeWidth;
+    return Object.assign(c, normalizeAppearance(c));
+  }
+
+  // 弹窗、导入和播放器共用此边界。只返回外观字段，重置样式不能把接口配置也带进去。
+  function normalizeAppearance(input) {
+    var c = input || {}, d = DEFAULT_CONFIG;
+    function number(key, min, max) {
+      var value = c[key];
+      if (value == null || String(value).trim() === "" || !Number.isFinite(Number(value))) return d[key];
+      return Math.min(max, Math.max(min, Math.round(Number(value))));
     }
-    if (c.strokeColor == null) c.strokeColor = DEFAULT_CONFIG.strokeColor;
-    if (c.shadowStrength == null) {
-      // 旧 shadow 显式 false → 无阴影；否则用默认强度
-      c.shadowStrength = c.shadow === false ? "none" : DEFAULT_CONFIG.shadowStrength;
+    function color(key) {
+      // input[type=color] 不接受合法的 #rgb 简写。
+      return normalizeColor(c[key], d[key]).replace(/^#(.)(.)(.)$/, "#$1$1$2$2$3$3");
     }
-    return c;
+    function family(value) {
+      var s = String(value || "").trim();
+      // 支持中文和带引号的本地字体列表，不接受 CSS 函数或样式声明。
+      return s.length <= 256 && !/[;{}()\\\x00-\x1f]/.test(s) &&
+        /^(?:"[^"\n]+"|'[^'\n]+'|[^,'"]+)(?:\s*,\s*(?:"[^"\n]+"|'[^'\n]+'|[^,'"]+))*$/.test(s) ? s : "";
+    }
+    function weight(key) {
+      var s = String(c[key] || "").trim();
+      return /^[1-9]00$/.test(s) ? s : d[key];
+    }
+    function flag(key) { return typeof c[key] === "boolean" ? c[key] : d[key]; }
+    var strength = c.shadowStrength == null && c.shadow === false ? "none" : String(c.shadowStrength || "").toLowerCase();
+    return {
+      fontFamily: family(c.fontFamily), fontWeight: weight("fontWeight"), fontSize: number("fontSize", 10, 60),
+      transFontFamily: family(c.transFontFamily), transFontWeight: weight("transFontWeight"),
+      transFontSize: Number(c.transFontSize) > 0 ? number("transFontSize", 10, 60) : 0,
+      fontColor: color("fontColor"), transColor: color("transColor"),
+      bottomOffset: number("bottomOffset", 0, 400), lineGap: number("lineGap", 0, 24),
+      strokeWidth: normalizeStrokeWidth(c.strokeWidth, c.stroke === false ? 0 : d.strokeWidth), strokeColor: color("strokeColor"),
+      shadowStrength: Object.prototype.hasOwnProperty.call(SHADOW_PRESETS, strength) ? strength : d.shadowStrength,
+      shadowColor: color("shadowColor"), shadowOpacity: number("shadowOpacity", 0, 100),
+      background: flag("background"), backgroundColor: color("backgroundColor"), backgroundOpacity: number("backgroundOpacity", 0, 100),
+      showOriginal: flag("showOriginal"), transOnTop: flag("transOnTop"), hideNativeCaptions: flag("hideNativeCaptions"),
+    };
+  }
+
+  function subtitleStyles(input, playerHeight) {
+    var c = normalizeAppearance(input);
+    function rgba(hex, opacity) {
+      var rgb = hex.slice(1).match(/../g).map(function (v) { return parseInt(v, 16); });
+      return "rgba(" + rgb.join(", ") + ", " + opacity / 100 + ")";
+    }
+    var shadow = c.shadowOpacity ? shadowCss(c.shadowStrength).replace(/#000/g, rgba(c.shadowColor, c.shadowOpacity)) : "none";
+    function row(trans) {
+      return {
+        fontSize: computeFontPx(playerHeight, (trans && c.transFontSize) || c.fontSize) + "px",
+        fontFamily: (trans && c.transFontFamily) || c.fontFamily || "'YouTube Noto', Roboto, Arial, sans-serif",
+        fontWeight: (trans && c.transFontWeight) || c.fontWeight,
+        color: trans ? c.transColor : c.fontColor,
+        textShadow: shadow, webkitTextStroke: c.strokeWidth + "px " + c.strokeColor, paintOrder: "stroke fill",
+        backgroundColor: c.background ? rgba(c.backgroundColor, c.backgroundOpacity) : "transparent",
+        padding: c.background ? "1px 8px" : "0", borderRadius: c.background ? "4px" : "0",
+      };
+    }
+    return { orig: row(false), trans: row(true), container: { gap: c.lineGap + "px" } };
   }
 
   function toInt(v, dflt) {
@@ -5485,7 +5544,8 @@
       playerSelector: ".html5-video-player",
       videoSelector: ".html5-main-video, video",
       // 原生字幕容器：注入双语字幕后要隐藏它，否则和我们的叠加层重影
-      nativeCaptionSelector: ".ytp-caption-window-container",
+      // 仅限当前播放器。沉浸式翻译的字幕是另一个 Shadow DOM 宿主，不能靠隐藏 CC 父节点去掉。
+      nativeCaptionSelector: ":is(.ytp-caption-window-container, #ytp-caption-window-container, .caption-window, #immersive-translate-caption-window)",
       // 字幕轨格式：json3 带词级时间（tOffsetMs）
       trackFormat: "json3",
       // 滚动 ASR 轨：同一句话在连续时间片里重发，重复文本要去重
@@ -5898,7 +5958,10 @@
       }
     }
     if (!any) return { ok: false, error: "未找到任何可识别的配置字段" };
-    return { ok: true, config: out };
+    // 旧版只有布尔开关，必须先迁移再补默认值。
+    if (src.strokeWidth == null) delete out.strokeWidth;
+    if (src.shadowStrength == null) delete out.shadowStrength;
+    return { ok: true, config: Object.assign(out, normalizeAppearance(out)) };
   }
 
   /* ---------------------------------------------------------------
@@ -6106,6 +6169,8 @@
     packRestoredTokens: packRestoredTokens,
     collapseWhitespace: collapseWhitespace,
     normalizeColor: normalizeColor,
+    normalizeAppearance: normalizeAppearance,
+    subtitleStyles: subtitleStyles,
     shadowCss: shadowCss,
     normalizeStrokeWidth: normalizeStrokeWidth,
     normalizeTargetLang: normalizeTargetLang,

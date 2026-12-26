@@ -118,7 +118,7 @@ async function evaluate(cdp, sid, expression) {
     { expression, awaitPromise: true, returnByValue: true },
     sid
   );
-  if (out.exceptionDetails) throw new Error(out.exceptionDetails.text || "evaluation failed");
+  if (out.exceptionDetails) throw new Error(out.exceptionDetails.exception?.description || out.exceptionDetails.text || "evaluation failed");
   return out.result.value;
 }
 
@@ -180,7 +180,7 @@ const MEASURE = `(() => {
   };
 })()`;
 
-async function measure(cdp, overrides) {
+async function measure(cdp, overrides, expression = MEASURE) {
   const server = await serve(overrides);
   const target = await cdp.send("Target.createTarget", { url: "about:blank" });
   const sid = (await cdp.send("Target.attachToTarget", { targetId: target.targetId, flatten: true }))
@@ -200,12 +200,91 @@ async function measure(cdp, overrides) {
       "(()=>{const f=document.getElementById('f');return document.readyState==='complete'&&f&&f.contentDocument&&f.contentDocument.readyState==='complete'&&!!f.contentDocument.querySelector('.content')})()",
       "popup iframe ready"
     );
-    return await evaluate(cdp, sid, MEASURE);
+    return await evaluate(cdp, sid, expression);
   } finally {
     await cdp.send("Target.detachFromTarget", { sessionId: sid }).catch(() => {});
     await cdp.send("Target.closeTarget", { targetId: target.targetId }).catch(() => {});
     server.close();
   }
+}
+
+// 在同一 popup 中操作真实表单；只替换扩展存储和消息通道。先测无高度 iframe，
+// 再按实际弹窗尺寸检查滚动、控件命中和样式，不用固定视口替代上面的防塌缩门禁。
+async function checkAppearance(frame, width) {
+  frame.style.width = width + "px";
+  frame.height = "600";
+  const w = frame.contentWindow, d = frame.contentDocument;
+  const $ = id => d.getElementById(id);
+  const check = (ok, message) => { if (!ok) throw new Error(`${width}px: ${message}`); };
+  const input = (id, value) => {
+    $(id).value = value;
+    $(id).dispatchEvent(new w.Event("input", { bubbles: true }));
+  };
+  const style = id => w.getComputedStyle($(id));
+  const box = id => $(id).getBoundingClientRect();
+  const content = d.querySelector(".content");
+  const visible = id => {
+    const r = box(id);
+    return r.width && r.height && d.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === $(id);
+  };
+
+  $("fontSize").focus();
+  input("fontSize", "36");
+  input("fontColor", "#eeaa00");
+  check(["previewOrig", "previewTrans"].every(id => $(id)?.textContent.trim() && visible(id)),
+    "改字号后未在控件旁看到双语预览");
+  check(visible("fontSize") && style("previewOrig").fontSize === w.DualsubCore.computeFontPx(360, 36) + "px" &&
+    style("previewOrig").color === "rgb(238, 170, 0)", "原文未实时更新");
+  check(style("previewTrans").fontSize === style("previewOrig").fontSize, "译文默认字号应跟随原文");
+  check(box("previewTrans").bottom <= box("previewOrig").top, "初始译文应在上");
+  $("transOnTop").click();
+  check(box("previewOrig").bottom <= box("previewTrans").top, "切换顺序未更新预览");
+  $("showOriginal").click();
+  check(!box("previewOrig").height && visible("previewTrans"), "关闭原文后应只预览译文");
+  $("showOriginal").click();
+  check(d.documentElement.scrollWidth <= width && content.scrollWidth <= content.clientWidth, "面板横向溢出");
+
+  input("fontWeight", "700");
+  input("fontFamily", "Noto Sans SC");
+  check(["previewOrig", "previewTrans"].every(id => style(id).fontWeight === "700" && style(id).fontFamily.includes("Noto Sans SC")),
+    "未独立设置前，两行应共用字重和字体");
+  check(["transFontSize", "transFontFamily", "transFontWeight"].every(id => $(id)?.value === ""),
+    "跟随时译文字段应留空，不应显示 0 或固定值");
+  check(["fontFamily", "transFontFamily"].every(id => $(id).list?.options.length >= 3), "两行均应能选用本地常用字体");
+  input("transFontWeight", "400");
+  input("transFontFamily", "Custom Local Font");
+  input("transFontSize", "28");
+  input("transColor", "#cceeff");
+  check(style("previewTrans").fontWeight === "400" && style("previewTrans").fontFamily.includes("Custom Local Font") &&
+    style("previewTrans").fontSize === w.DualsubCore.computeFontPx(360, 28) + "px" &&
+    style("previewTrans").color === "rgb(204, 238, 255)" && style("previewOrig").fontWeight === "700" &&
+    style("previewOrig").fontFamily.includes("Noto Sans SC") && style("previewOrig").color === "rgb(238, 170, 0)",
+    "译文样式应独立生效，不覆盖原文");
+  input("transFontSize", "");
+  input("transFontFamily", "");
+  input("transFontWeight", "");
+  check(["fontSize", "fontWeight", "fontFamily"].every(prop => style("previewTrans")[prop] === style("previewOrig")[prop]),
+    "清空后未重新跟随原文");
+
+  $("apiBaseUrl").value = "https://gw.example/v1";
+  check($("hideNativeCaptions").checked, "默认应隐藏原生 CC");
+  $("hideNativeCaptions").click();
+  check(!$("hideNativeCaptions").checked, "CC 开关未响应点击");
+  input("lineGap", "12");
+  input("shadowStrength", "strong");
+  input("shadowColor", "#031829");
+  input("shadowOpacity", "64");
+  $("background").click();
+  input("backgroundColor", "#221100");
+  input("backgroundOpacity", "37");
+  check(style("subtitlePreview").gap === "12px" && style("previewTrans").backgroundColor === "rgba(34, 17, 0, 0.37)" &&
+    /rgba\(3, 24, 41, 0.64\)/.test(style("previewOrig").textShadow), "行距/阴影/背景未实时反映在预览");
+  $("resetAppearanceBtn").click();
+  const defaults = w.DualsubCore.DEFAULT_CONFIG;
+  check($("lineGap").value === String(defaults.lineGap) && $("shadowStrength").value === defaults.shadowStrength &&
+    !$("background").checked && $("hideNativeCaptions").checked && $("apiBaseUrl").value === "https://gw.example/v1" &&
+    style("subtitlePreview").gap === defaults.lineGap + "px" && style("previewOrig").backgroundColor === "rgba(0, 0, 0, 0)",
+    "恢复默认外观误改 API 或未恢复样式");
 }
 
 function checkLayout(m) {
@@ -263,6 +342,11 @@ function checkLayout(m) {
       process.exit(1);
     }
     assert.ok(now.detailsCount > 0, "预期存在可折叠分区");
+
+    for (const width of [380, 320]) {
+      await measure(cdp, null, `(${checkAppearance})(document.getElementById('f'), ${width})`);
+      console.log(`PASS popup ${width}px 双语预览`);
+    }
 
     // 2) 故障注入：退回 v0.6.4 的 height:100% + overflow:hidden 写法，门禁必须变红。
     //    否则这个门禁是装饰性的。
