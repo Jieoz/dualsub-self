@@ -8,20 +8,21 @@
       :root {
         color-scheme: light dark;
         --line: #ddd;
-        --muted: #888;
+        --muted: #5f6368;
         --accent: #1a73e8;
         --bg: #fff;
         --fg: #1a1a1a;
         --panel: #fafafa;
       }
       @media (prefers-color-scheme: dark) {
-        :root { --line: #3a3a3a; --muted: #9aa0a6; --bg: #1f1f1f; --fg: #eee; --panel: #262626; }
+        :root { --line: #3a3a3a; --muted: #b0b6bd; --bg: #1f1f1f; --fg: #eee; --panel: #262626; }
       }
       * { box-sizing: border-box; }
       body {
         /* 380px：Chrome popup 实际可用宽度上限附近，比 340px 多出的空间用于
            两列排布，减少纵向堆叠（popup 最大高度只有 600px，纵向是稀缺资源）。 */
         width: 380px;
+        max-width: 100%;
         margin: 0;
         padding: 0;
         font-family: -apple-system, "Segoe UI", Roboto, "PingFang SC",
@@ -153,6 +154,33 @@
       .ok { color: #137333; }
       .err { color: #c5221f; }
       .hint { color: var(--muted); font-size: 11px; margin-top: 3px; line-height: 1.45; }
+      #appearance { overflow: clip; }
+      #appearance .grid2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      #appearance :is(input, select, summary, button) { scroll-margin-top: 184px; }
+      /* 把预览钉在外观区内，不遮住后面的设置，也不另开滚动区。 */
+      #subtitlePreview {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        min-height: 78px;
+        padding: 9px 6px;
+        margin: 8px 0;
+        border-radius: 4px;
+        background: linear-gradient(120deg, #324154, #788a99);
+        text-align: center;
+        line-height: 1.3;
+      }
+      #subtitlePreview > div {
+        max-width: 100%;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        padding: 0 6px;
+      }
     </style>
   </head>
   <body>
@@ -194,19 +222,25 @@
         </div>
       </section>
 
-      <!-- 字幕外观：常调项（字号、位置、颜色、上下顺序）集中在一屏内 -->
-      <section>
+      <!-- 字幕外观：常用项集中，两行独立设置，预览随调节实时更新 -->
+      <section id="appearance">
         <h2>字幕外观</h2>
         <div class="body">
           <div class="grid2">
             <div>
-              <label for="fontSize">字号 (px)</label>
+              <label for="fontSize">原文字号 (px)</label>
               <input type="number" id="fontSize" min="10" max="60" />
             </div>
             <div>
-              <label for="bottomOffset">底部间距 (px)</label>
-              <input type="number" id="bottomOffset" min="0" max="400" />
+              <label for="transFontSize">译文字号 (px)</label>
+              <input type="number" id="transFontSize" min="10" max="60" placeholder="跟随原文" />
             </div>
+          </div>
+          <div id="subtitlePreview" role="group" aria-label="字幕预览">
+            <div id="previewOrig" lang="en">Look up.</div>
+            <div id="previewTrans">抬头看。</div>
+          </div>
+          <div class="grid2">
             <div>
               <label for="fontColor">原文颜色</label>
               <input type="color" id="fontColor" />
@@ -215,20 +249,8 @@
               <label for="transColor">译文颜色</label>
               <input type="color" id="transColor" />
             </div>
-          </div>
-          <div class="inline"><input type="checkbox" id="showOriginal" /><label for="showOriginal">显示原文行</label></div>
-          <div class="inline"><input type="checkbox" id="transOnTop" /><label for="transOnTop">译文在上（原文在下）</label></div>
-          <div class="hint">字号是常规窗口下的基准值，全屏/影院模式按播放器高度同比放大。</div>
-        </div>
-      </section>
-
-      <!-- 高级样式：设一次基本不再动，默认折叠 -->
-      <details>
-        <summary>高级样式（字重、字体、描边、阴影）</summary>
-        <div class="body">
-          <div class="grid2">
             <div>
-              <label for="fontWeight">字重</label>
+              <label for="fontWeight">原文字重</label>
               <select id="fontWeight">
                 <option value="400">常规 (400)</option>
                 <option value="500">中等 (500)</option>
@@ -236,6 +258,60 @@
                 <option value="700">粗体 (700)</option>
               </select>
             </div>
+            <div>
+              <label for="transFontWeight">译文字重</label>
+              <select id="transFontWeight">
+                <option value="">跟随原文</option>
+                <option value="400">常规 (400)</option>
+                <option value="500">中等 (500)</option>
+                <option value="600">半粗 (600)</option>
+                <option value="700">粗体 (700)</option>
+              </select>
+            </div>
+            <div>
+              <label for="fontFamily">原文字体</label>
+              <input type="text" id="fontFamily" list="localFonts" placeholder="默认字体" />
+            </div>
+            <div>
+              <label for="transFontFamily">译文字体</label>
+              <input type="text" id="transFontFamily" list="localFonts" placeholder="跟随原文" />
+            </div>
+          </div>
+          <datalist id="localFonts">
+            <option value="Microsoft YaHei">微软雅黑</option>
+            <option value="PingFang SC">苹方</option>
+            <option value="Noto Sans SC">思源黑体</option>
+            <option value="Noto Serif SC">思源宋体</option>
+            <option value="SimSun">宋体</option>
+            <option value="Arial"></option>
+            <option value="Georgia"></option>
+            <option value="Verdana"></option>
+          </datalist>
+          <div class="hint">选择或输入本机字体名。译文字号、字体、字重留空跟随原文。</div>
+          <div class="inline"><input type="checkbox" id="hideNativeCaptions" /><label for="hideNativeCaptions">启用双语时隐藏原生 CC 字幕</label></div>
+          <div class="hint">仅隐藏当前播放器的 CC 与沉浸式翻译字幕层；不点 CC 按钮、不切换轨道、不改网站偏好。</div>
+          <div class="grid2">
+            <div class="inline"><input type="checkbox" id="showOriginal" /><label for="showOriginal">显示原文行</label></div>
+            <div class="inline"><input type="checkbox" id="transOnTop" /><label for="transOnTop">译文在上</label></div>
+            <div>
+              <label for="bottomOffset">底部间距 (px)</label>
+              <input type="number" id="bottomOffset" min="0" max="400" />
+            </div>
+            <div>
+              <label for="lineGap">行间距 (px)</label>
+              <input type="number" id="lineGap" min="0" max="24" />
+            </div>
+          </div>
+          <div class="hint">字号随播放器高度缩放；底部间距与行间距仅在播放器中生效。</div>
+          <button id="resetAppearanceBtn" class="secondary" style="margin-top:8px">恢复默认外观</button>
+        </div>
+      </section>
+
+      <!-- 高级样式：设一次基本不再动，默认折叠 -->
+      <details id="appearanceAdvanced">
+        <summary>高级样式（描边、阴影、背景）</summary>
+        <div class="body">
+          <div class="grid2">
             <div>
               <label for="shadowStrength">阴影强度</label>
               <select id="shadowStrength">
@@ -246,18 +322,32 @@
               </select>
             </div>
             <div>
-              <label for="strokeWidth">描边粗细 <span id="strokeWidthVal" class="hint" style="display:inline">1.2 px</span></label>
-              <input type="range" id="strokeWidth" min="0" max="3" step="0.1" />
+              <label for="shadowOpacity">阴影不透明度 (%)</label>
+              <input type="number" id="shadowOpacity" min="0" max="100" />
+            </div>
+            <div>
+              <label for="shadowColor">阴影颜色</label>
+              <input type="color" id="shadowColor" />
             </div>
             <div>
               <label for="strokeColor">描边颜色</label>
               <input type="color" id="strokeColor" />
             </div>
+            <div>
+              <label for="strokeWidth">描边粗细 <span id="strokeWidthVal" class="hint" style="display:inline">1.2 px</span></label>
+              <input type="range" id="strokeWidth" min="0" max="3" step="0.1" />
+            </div>
+            <div>
+              <label for="backgroundColor">背景颜色</label>
+              <input type="color" id="backgroundColor" />
+            </div>
+            <div>
+              <label for="backgroundOpacity">背景不透明度 (%)</label>
+              <input type="number" id="backgroundOpacity" min="0" max="100" />
+            </div>
+            <div class="inline"><input type="checkbox" id="background" /><label for="background">背景框</label></div>
           </div>
-          <label for="fontFamily">字体（留空 = 默认）</label>
-          <input type="text" id="fontFamily" placeholder="如 Noto Sans SC" />
-          <div class="inline"><input type="checkbox" id="background" /><label for="background">背景框</label></div>
-          <div class="hint">描边粗细 0 = 关闭描边；描边与阴影用于提升亮背景下的可读性。字体仅用本地/系统已安装字体，不远程加载。</div>
+          <div class="hint">描边粗细 0 = 关闭描边。阴影与背景用于提升亮背景下的可读性；字体仅用本地/系统已安装字体，不远程加载。</div>
         </div>
       </details>
 

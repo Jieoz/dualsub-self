@@ -3433,6 +3433,39 @@ test("DEFAULT_CONFIG 含关键字段且颜色非空", () => {
 /* ============ 5f-2. 描边/阴影自定义：shadowCss + normalizeStrokeWidth + migrateConfig ============ */
 console.log("\n[描边/阴影：shadowCss + normalizeStrokeWidth + migrateConfig]");
 
+test("字幕外观：两行独立、阴影底色及 CC 开关在配置备份中无损往返", () => {
+  const profile = { fontSize: 18, fontWeight: '500', fontFamily: 'Arial', fontColor: '#ffffff',
+    transFontSize: 26, transFontWeight: '700', transFontFamily: 'Noto Sans SC', transColor: '#ffdc66',
+    lineGap: 6, shadowColor: '#032033', shadowOpacity: 72, background: true,
+    backgroundColor: '#241504', backgroundOpacity: 42, hideNativeCaptions: false, strokeWidth: 1.4 };
+  const loaded = Core.importConfig(Core.exportConfig(profile));
+  assert.ok(loaded.ok);
+  for (const [key, value] of Object.entries(profile)) assert.strictEqual(loaded.config[key],value,key);
+  const css = Core.subtitleStyles(loaded.config,480);
+  assert.strictEqual(css.orig.fontSize,'18px'); assert.strictEqual(css.trans.fontSize,'26px');
+  assert.strictEqual(css.trans.fontFamily,'Noto Sans SC'); assert.strictEqual(css.trans.fontWeight,'700');
+  assert.strictEqual(css.orig.fontFamily,'Arial'); assert.strictEqual(css.container.gap,'6px');
+  assert.strictEqual(css.trans.color,'#ffdc66');assert.strictEqual(css.orig.color,'#ffffff');
+  assert.match(css.trans.textShadow,/rgba\(3, 32, 51, 0.72\)/);
+  assert.strictEqual(css.orig.backgroundColor,'rgba(36, 21, 4, 0.42)');
+  assert.strictEqual(Core.subtitleStyles(profile,960).trans.fontSize,'52px');
+});
+
+test("字幕外观：旧版开关、短颜色、非法值和零值导入", () => {
+  const old = Core.importConfig(JSON.stringify({fontFamily:'Arial',fontSize:28,fontColor:'#abc',stroke:false,shadow:false})).config;
+  assert.strictEqual(old.strokeWidth,0); assert.strictEqual(old.shadowStrength,'none');
+  assert.strictEqual(old.hideNativeCaptions,true); assert.strictEqual(old.fontColor,'#aabbcc');
+  const css=Core.subtitleStyles(old,480);
+  assert.deepStrictEqual(css.trans.fontSize,css.orig.fontSize); assert.strictEqual(css.trans.fontFamily,'Arial');
+  const bad=Core.normalizeAppearance({transFontSize:999,fontSize:-9,shadowColor:'url(x)',fontFamily:'url(x)',
+    lineGap:-1,shadowOpacity:0,backgroundOpacity:0,bottomOffset:0,transFontWeight:'bad',strokeWidth:0,apiModel:'test'});
+  assert.strictEqual(bad.transFontSize,60); assert.strictEqual(bad.fontSize,10);
+  assert.strictEqual(bad.fontFamily,'');assert.strictEqual(bad.transFontWeight,'');
+  assert.strictEqual(bad.shadowColor,'#000000');assert.ok(!('apiModel' in bad));
+  for(const k of ['lineGap','backgroundOpacity','shadowOpacity','bottomOffset','strokeWidth'])assert.strictEqual(bad[k],0,k);
+  assert.strictEqual(Core.subtitleStyles(bad,480).trans.textShadow,'none');
+});
+
 test("shadowCss 四档映射 + 非法回落 medium", () => {
   assert.strictEqual(Core.shadowCss("none"), "none");
   assert.strictEqual(Core.shadowCss("weak"), "0 1px 2px #000");

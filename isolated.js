@@ -1900,6 +1900,7 @@
   }
 
   function clearRenderer() {
+    restoreNativeCaptions();
     teardownFontObserver();
     if (state.renderer && state.renderer.parentNode) {
       state.renderer.parentNode.removeChild(state.renderer);
@@ -1920,28 +1921,22 @@
       ".dualsub-subtitle{",
       "  display:inline-block; max-width:100%; line-height:1.25;",
       "  font-size:calc(var(--ds-fontsize,22px) * var(--ds-fit-scale,1));",
+      "  color:var(--ds-color,#fff);",
       "  font-family:var(--ds-fontfamily,'YouTube Noto',Roboto,Arial,sans-serif);",
       "  font-weight:var(--ds-fontweight,500);",
       "  white-space:nowrap; overflow:visible;",
-      "}",
-      ".dualsub-subtitle.dualsub-orig{ color:var(--ds-orig-color,#fff); }",
-      ".dualsub-trans{ color:var(--ds-trans-color,#7fdfff); }",
-      // 描边/阴影改为变量驱动（width=0 即无描边，无需 class 开关）。
-      // paint-order:stroke fill 让描边描在文字下方，不啃掉字形。
-      ".dualsub-subtitle{",
-      "  -webkit-text-stroke: var(--ds-stroke-width,1.2px) var(--ds-stroke-color,#000);",
+      "  -webkit-text-stroke:var(--ds-stroke-width,0);",
       "  paint-order:stroke fill;",
-      "  text-shadow: var(--ds-shadow, 0 0 4px #000,0 1px 2px #000);",
-      "}",
-      ".dualsub-bg .dualsub-subtitle{",
-      "  background:rgba(0,0,0,0.6); padding:1px 8px; border-radius:4px;",
+      "  text-shadow:none;",
       "}",
       ".dualsub-trans.dualsub-pending{ opacity:0.55; font-style:italic; }",
       ".dualsub-trans.dualsub-capretry{ opacity:0.5; font-size:0.85em; }",
       ".dualsub-trans.dualsub-failed{ opacity:0.6; font-style:italic; color:#ff8a8a; }",
       ".dualsub-hidden{ display:none !important; }",
       // 原生字幕容器的选择器来自站点适配器（YouTube 与 Netflix 结构不同）
-      ".dualsub-hide-native-captions " + SITE.nativeCaptionSelector + "{ display:none !important; }",
+      // 不点击 CC、不切轨，不写入网站偏好。播放器重建或换字幕节点时规则自动重新匹配。
+      ".dualsub-hide-native-captions " + SITE.nativeCaptionSelector + "{ display:none !important; opacity:0 !important; pointer-events:none !important; }",
+      SITE.id === "youtube" ? ".dualsub-hide-native-captions video.html5-main-video::-webkit-media-text-track-container{ display:none !important; }" : "",
     ].join("\n");
     var styleEl = document.createElement("style");
     styleEl.id = STYLE_ID;
@@ -1949,42 +1944,29 @@
     document.documentElement.appendChild(styleEl);
   }
 
-  /** 把配置里的样式写成 CSS 变量 + 开关 class */
+  /** 播放器与预览共用 Core.subtitleStyles；两行各自的字体/字号/颜色互不覆盖。 */
   function applyStyleVars() {
     var r = state.renderer;
     if (!r) return;
-    applyFontSize(); // 字号随播放器高度同比缩放（全屏放大），并(重)挂 ResizeObserver
-    // 字重：直接写 CSS（"400"|"500"|"700"…）。空/非法回落默认。
-    var fw = String(config.fontWeight == null ? "" : config.fontWeight).trim();
-    r.style.setProperty("--ds-fontweight", fw || DEFAULT_CONFIG.fontWeight);
-    // 字体族：空 = 用内置默认族（CSS 里 var 的 fallback 生效）；否则整串写入（仅本地/系统字体）。
-    var ff = String(config.fontFamily == null ? "" : config.fontFamily).trim();
-    if (ff) {
-      r.style.setProperty("--ds-fontfamily", ff);
-    } else {
-      r.style.removeProperty("--ds-fontfamily");
-    }
+    var player = playerEl();
+    var st = Core.subtitleStyles(config, player ? player.clientHeight : 480);
     r.style.setProperty("--ds-bottom", config.bottomOffset + "px");
-    // 颜色兜底：非法/空值回落默认色，绝不写空串导致 CSS 变量失效
-    r.style.setProperty(
-      "--ds-orig-color",
-      Core.normalizeColor(config.fontColor, DEFAULT_CONFIG.fontColor)
-    );
-    r.style.setProperty(
-      "--ds-trans-color",
-      Core.normalizeColor(config.transColor, DEFAULT_CONFIG.transColor)
-    );
-    // 描边：粗细(px) + 颜色，变量驱动。strokeWidth=0 → 0px 即无描边（不再用 class 开关）。
-    var sw = Core.normalizeStrokeWidth(config.strokeWidth, DEFAULT_CONFIG.strokeWidth);
-    r.style.setProperty("--ds-stroke-width", sw + "px");
-    r.style.setProperty(
-      "--ds-stroke-color",
-      Core.normalizeColor(config.strokeColor, DEFAULT_CONFIG.strokeColor)
-    );
-    // 阴影：按 shadowStrength 查表注入整串 text-shadow（none→无阴影）。
-    r.style.setProperty("--ds-shadow", Core.shadowCss(config.shadowStrength));
-    r.classList.toggle("dualsub-bg", !!config.background);
-    // 重排译文/原文顺序
+    r.style.gap = st.container.gap;
+    r.classList.remove("dualsub-bg");
+    [[r._orig, st.orig], [r._trans, st.trans]].forEach(function (pair) {
+      var row = pair[0], style = pair[1];
+      if (!row) return;
+      var inline = Object.assign({}, style);
+      delete inline.fontSize;
+      delete inline.color;
+      row.style.cssText = "";
+      Object.assign(row.style, inline);
+      row.style.setProperty("--ds-fontsize", style.fontSize);
+      row.style.setProperty("--ds-color", style.color);
+    });
+    fitSubtitleRows();
+    setupFontObserver(player);
+    // 重排译文/原文顺序；顺序切换只换节点，不重建播放器或重新取译文。
     if (r._trans && r._orig) {
       if (config.transOnTop && r.firstChild !== r._trans) {
         r.insertBefore(r._trans, r._orig);
@@ -1996,9 +1978,11 @@
 
   function updateNativeCaptionVisibility() {
     var player = playerEl();
+    if (state.captionOwner && state.captionOwner !== player) restoreNativeCaptions();
     if (!player) return;
-    if (!config.enabled || !state.renderer) {
+    if (!config.enabled || !state.renderer || config.hideNativeCaptions === false || state.renderer.parentNode !== player) {
       player.classList.remove("dualsub-hide-native-captions");
+      state.captionOwner = null;
       return;
     }
     var domHasDualsubText = state.renderer && (
@@ -2008,12 +1992,15 @@
     var timelineHasDualsubText = state.renderUnits.some(function (u) {
       return u && (String(u.originalText || "").trim() !== "" || String(u.translation || "").trim() !== "");
     });
-    player.classList.toggle("dualsub-hide-native-captions", !!(domHasDualsubText || timelineHasDualsubText));
+    var active = !!(domHasDualsubText || timelineHasDualsubText);
+    player.classList.toggle("dualsub-hide-native-captions", active);
+    state.captionOwner = active ? player : null;
   }
 
   function restoreNativeCaptions() {
-    var player = playerEl();
+    var player = state.captionOwner || playerEl();
     if (player) player.classList.remove("dualsub-hide-native-captions");
+    state.captionOwner = null;
   }
 
   /**
@@ -2036,17 +2023,6 @@
     });
   }
 
-  function applyFontSize() {
-    var r = state.renderer;
-    if (!r) return;
-    var player = playerEl();
-    var h = player ? player.clientHeight : 0;
-    var px = Core.computeFontPx(h, config.fontSize);
-    r.style.setProperty("--ds-fontsize", px + "px");
-    fitSubtitleRows();
-    setupFontObserver(player);
-  }
-
   /**
    * 在播放器上挂 ResizeObserver：尺寸变化（全屏/影院/窗口缩放）时重算字号。
    * 幂等：已观察当前播放器则跳过；播放器换了先 disconnect 旧的再观察新的。
@@ -2060,12 +2036,8 @@
       teardownFontObserver(); // 播放器换了 → 解绑旧的
     }
     var ro = new ResizeObserver(function () {
-      var rr = state.renderer;
-      if (!rr) return;
-      var p = playerEl();
-      var px = Core.computeFontPx(p ? p.clientHeight : 0, config.fontSize);
-      rr.style.setProperty("--ds-fontsize", px + "px");
-      fitSubtitleRows();
+      if (!state.renderer) return;
+      applyStyleVars();
     });
     try {
       ro.observe(player);

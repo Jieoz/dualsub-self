@@ -261,7 +261,9 @@ if(name==="priority-overtake"){assert.equal(r.fullSrtStatus&&r.fullSrtStatus.sta
           report=out.result.value;if(report&&report.finished)break;
         }
         if(process.env.DUALSUB_REPLAY_DEBUG)console.log(JSON.stringify(report));
-        check(name,report||{});passed++;console.log(`PASS ${name}`);
+        check(name,report||{});
+        if(name==='happy') await require('./appearance.js')(cdp,sessionId);
+        passed++;console.log(`PASS ${name}`);
       }catch(error){
         console.error(`FAIL ${name}: ${error.stack||error}`);
         process.exitCode=1; // Continue: later scenarios (especially config-missing) must execute.
