@@ -115,6 +115,50 @@ test('old translation cannot release playback while seeking', () => {
   f.context.maybeResumeAfterFirstTranslation(0); f.advance(2100);
   assert.equal(f.video.paused, true, 'previous gate resumed during seek');
 });
+// Route real media events through the same debounce and wait code as playback.
+function landing(mode) {
+  const f=fixture(mode==='paused'), {context:c,state:s,video:v}=f;
+  s.firstClipReady=true;s.clips=Array.from({length:6},(_,i)=>({startMs:i*10000,endMs:(i+1)*10000}));
+  s.currentClipIdx=0;s.videoEl=v;s.segmentationMode='block';s.clipUnits[0]=[{}];
+  s.renderer.parentElement={classList:{contains:x=>x===mode}};
+  c.config.enabled=true;c.config.waitForFirstTranslation=mode!=='off';
+  if(mode==='warm')s.clipUnits[3]=[{}];
+  if(mode==='denied')s.accessError={code:403};
+  if(mode==='missing')c.config.apiModel='';
+  if(mode==='fallback')s.segmentationMode='fallback';
+  if(mode==='failed')s.clipState[3]='failed';
+  if(mode==='same')s.currentClipIdx=3;
+  const dispatched=[];
+  Object.assign(c,{SEEK_SETTLE_MS:350,document:{hidden:mode==='hidden'},currentTimeMs:()=>v.currentTime*1000,
+    clipIdxAt:ms=>Math.min(5,Math.floor(ms/10000)),syncLoops(){},prefetchAround(ms){dispatched.push(ms);s.currentClipIdx=c.clipIdxAt(ms);}});
+  vm.runInContext(source.slice(source.indexOf('  function onSeeking()'),source.indexOf('  function requestRender()')),c);
+  f.jump=t=>{c.onSeeking();v.currentTime=t;c.onSeeked();};f.dispatched=dispatched;
+  f.jump(mode==='tail'?65:31);return f;
+}
+test('a playing cold seek after startup waits on the landing pair, not the original clip',()=>{
+  const {state:s,context:c,video:v,advance,timers,dispatched}=landing('cold');
+  advance(349);assert.equal(v.paused,false);assert.deepEqual(dispatched,[]);
+  advance(1);assert.equal(v.paused,true,'cold landing played through the wait');assert.equal(s.waitGateClipIdx,3);
+  assert.deepEqual(dispatched,[31000]);s.clipUnits[3]=[{}];c.maybeResumeAfterFirstTranslation(3);
+  assert.equal(v.paused,true);s.clipUnits[4]=[{}];c.maybeResumeAfterFirstTranslation(4);
+  assert.equal(v.paused,false);assert.equal(v.plays,1);assert.equal(timers.size,0);
+});
+test('seeking again neither extends a cold wait nor recaptures a manual release',()=>{
+  for(const manual of [false,true]){
+    const f=landing('cold');f.advance(350);const t=f.state.waitPausedAt;assert.ok(t!=null);
+    f.advance(5000);f.jump(42);
+    if(manual){f.context.markUserPlayIntent();f.video.play();f.context.acceptUserPlay(f.video);}
+    f.advance(350);
+    if(!manual){assert.equal(f.state.waitGateClipIdx,4);assert.equal(f.state.waitPausedAt,t);f.advance(24649);assert.equal(f.video.paused,true);f.advance(1);}
+    assert.equal(f.video.paused,false);assert.equal(f.timers.size,0);
+  }
+});
+test('unavailable, warm, same-clip, paused and non-content seeks never acquire a new pause',()=>{
+  for(const mode of ['warm','paused','same','off','hidden','ad-showing','ad-interrupting','tail','fallback','denied','failed','missing']){
+    const f=landing(mode);f.advance(1000);assert.equal(f.video.pauses,0,mode);assert.equal(f.video.plays,0,mode);
+    assert.equal(f.state.firstClipReady,true,mode);assert.equal(f.timers.size,0,mode);
+  }
+});
 console.log(`wait lifecycle unit: ${total - failed}/${total} passed`);
 module.exports = {total, failed};
 if (require.main === module) process.exitCode = failed ? 1 : 0;

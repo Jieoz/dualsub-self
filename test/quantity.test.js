@@ -14,6 +14,42 @@ const pressure = ["At 2,500 millitorr,", "roughly 0.05 psi."];
 const good = ["气压为2500毫托", "约合0.05磅/平方英寸"];
 async function verify() {
   const cases = [];
+  cases.push(["pixel dimensions stay in order on their source screen, not on the preceding object",()=>{
+    const source=['for me a program that takes in a grid of','28x28 pixels like this and outputs a'];
+    for (const bad of [['它接收28×28像素网格','并输出一个'],['它接收28x28像素网格','28乘28像素，并输出一个'],['接收网格','并输出一个']]) {
+      assert.throws(()=>parse(source,...bad),/quantity/);
+    }
+    for (const dim of ['28 乘 28','28x28','28×28','２８ Ｘ ２８','28*28']) {
+      assert.doesNotThrow(()=>parse(source,'写个接收网格的程序','像这种'+dim+'像素的，再输出'));
+    }
+    assert.throws(()=>parse(['render 48 X 32 pixels'],'绘制32×48像素'),/quantity/);
+    assert.throws(()=>parse(['render 48','x 32 pixels'],'绘制48','乘32像素'),/quantity/);
+    assert.doesNotThrow(()=>parse(['Model R28x28 and 784 pixel neurons'],'这个型号和784个像素神经元'));
+    assert.doesNotThrow(()=>parse(['render 48 x 32 pixels'],'绘制48乘以32的图像'));
+  }]);
+  cases.push(["a digit identified at the end of a sentence cannot migrate to the next one",async()=>{
+    const src=['We have no trouble recognizing it as a 3.', 'And we can do this quickly.'];
+    const moved=['我们能轻松把它识别为','3。我们很快就能做到'];
+    assert.throws(()=>parse(src,...moved),/quantity/);
+    assert.throws(()=>parse(['We classified it as a 7.'],'把它归为数字八'),/quantity/);
+    assert.throws(()=>parse(['They read it as a 7.'],'读成了17'),/quantity/);
+    assert.doesNotThrow(()=>parse(['We classify it as a 5.'],'我们把它归为五'));
+    assert.doesNotThrow(()=>parse(['Read it as a 3.5.'],'把它读成三点五'));
+    assert.doesNotThrow(()=>parse(['We recognize it as a 3D model.'],'我们认出这是立体模型'));
+    assert.doesNotThrow(()=>parse(['Read it as a 1.'],'读成一个1'));
+    const cues=cuesOf(...src), valid=['我们能轻松认出这是个3','我们很快就能做到'];
+    let count=0;
+    const result=await Core.translateContextBlock({...options,cues,bypassBoundary:true,fetchImpl:async(_,req)=>{
+      const [system,user]=JSON.parse(req.body).messages;
+      assert.deepEqual(JSON.parse(user.content).sentences.flat().map(q=>q.text),src);
+      if(++count===2)assert.match(system.content,/quantity/);
+      return reply(screensOf(...(count===1?moved:valid)));
+    }});
+    assert.equal(count,2);assert.deepEqual(result.units.map(q=>q.translation),valid);
+    const wrong=result.segments.map((q,i)=>{const seg={...q,translation:moved[i]};return {...seg,integrity:Core.semanticSegmentIntegrity(seg)};});
+    assert.throws(()=>Core.materializeReadableSemanticUnits(wrong,cues,{requireIntegrity:true}),/quantity/);
+    assert.deepEqual(Core.materializeReadableSemanticUnits(result.segments,cues,{requireIntegrity:true}).map(q=>q.startMs),[0,2000]);
+  }]);
   cases.push(["a plural numeral is a digit, not elapsed time; require the right digit",()=>{
     const phrase="these are recognizable as 3s";
     for(const ok of ["都认得出是3","它们都是数字三"])assert.doesNotThrow(()=>parse([phrase],ok));
