@@ -19,13 +19,19 @@
 
   // 表单字段 id 列表（与 DEFAULT_CONFIG 对应）
   var TEXT_FIELDS = ["apiBaseUrl", "apiKey", "apiModel", "apiUserAgent", "apiOriginator", "targetLang", "fontFamily", "transFontFamily"];
-  var NUM_FIELDS = ["fontSize", "transFontSize", "bottomOffset", "tailTrimMs", "lineGap", "shadowOpacity", "backgroundOpacity"];
+  var NUM_FIELDS = ["fontSize", "transFontSize", "bottomOffset", "sideMargin", "tailTrimMs", "lineGap",
+    "shadowX", "shadowY", "shadowBlur", "shadowOpacity", "backgroundOpacity"];
   var COLOR_FIELDS = ["fontColor", "transColor", "strokeColor", "shadowColor", "backgroundColor"];
-  var BOOL_FIELDS = ["enabled", "background", "transOnTop", "showOriginal", "showLoading", "waitForFirstTranslation", "hideNativeCaptions"];
-  var SELECT_FIELDS = ["apiMode", "sourceLang", "fontWeight", "transFontWeight", "shadowStrength"];
-  var APPEARANCE_FIELDS = ["fontFamily", "transFontFamily", "fontWeight", "transFontWeight", "fontSize", "transFontSize",
-    "fontColor", "transColor", "bottomOffset", "lineGap", "strokeWidth", "strokeColor", "shadowStrength", "shadowColor",
-    "shadowOpacity", "background", "backgroundColor", "backgroundOpacity", "showOriginal", "transOnTop", "hideNativeCaptions"];
+  var BOOL_FIELDS = ["enabled", "background", "transOnTop", "showOriginal", "showLoading", "waitForFirstTranslation", "hideNativeCaptions", "avoidControls"];
+  var STYLE_SELECTS = ["fontWeight", "transFontWeight", "shadowStrength", "subtitlePosition", "subtitleAlign"];
+  var SELECT_FIELDS = ["apiMode", "sourceLang"].concat(STYLE_SELECTS);
+  // 推荐只在主动点击时套用，不作为默认值或旧版配置的迁移目标。
+  var MOVIE_APPEARANCE = {
+    transOnTop: true, showOriginal: true,
+    transColor: "#7fdfff", transFontSize: 24, transFontWeight: "600",
+    fontColor: "#ffffff", fontSize: 18, fontWeight: "400",
+    background: true, backgroundColor: "#000000", backgroundOpacity: 45,
+  };
   // strokeWidth 是 0–3 的小数滑块，单独处理（NUM_FIELDS 走 parseInt 会截断小数）。
 
   function $(id) {
@@ -119,10 +125,9 @@
       try {
         chrome.storage.local.get([key], function (res) {
           var saved = res && res[key];
-          var merged = Object.assign({}, DEFAULT_CONFIG, saved && typeof saved === "object" ? saved : {});
-          // 平滑迁移旧配置（布尔 stroke/shadow → strokeWidth/shadowStrength），让老用户控件正确回显
-          if (Core.migrateConfig) merged = Core.migrateConfig(merged);
-          resolve(merged);
+          // 先迁移再补默认，否则默认强度会遮住旧版 shadow:false。
+          var raw = saved && typeof saved === "object" ? saved : {};
+          resolve(Object.assign({}, DEFAULT_CONFIG, Core.migrateConfig ? Core.migrateConfig(raw) : raw));
         });
       } catch (e) {
         resolve(Object.assign({}, DEFAULT_CONFIG));
@@ -192,7 +197,7 @@
     }
     // 固定选项的下拉（如 fontWeight / shadowStrength）：直接按值选中
     if ($("apiMode")) trySetSelect("apiMode", config.apiMode || "auto");
-    ["fontWeight", "transFontWeight", "shadowStrength"].forEach(function (id) {
+    STYLE_SELECTS.forEach(function (id) {
       if (config[id] != null) trySetSelect(id, String(config[id]));
     });
     if ($("sourceLang") && config.sourceLang != null) {
@@ -205,8 +210,14 @@
 
   function renderPreview() {
     var config = readForm();
-    var styles = Core.subtitleStyles(config, 360);
-    Object.assign($("subtitlePreview").style, styles.container);
+    var preview = $("subtitlePreview");
+    var previewHeight = 120;
+    var styles = Core.subtitleStyles(config, 360, previewHeight);
+    preview.style.minHeight = previewHeight + "px";
+    Object.assign(preview.style, styles.container);
+    preview.style.paddingInline = "calc(2% + " + styles.sideInset + ")";
+    $("shadowOffsets").hidden = config.shadowStrength !== "custom";
+    $("bottomOffset").disabled = config.subtitlePosition === "middle";
     Object.assign($("previewOrig").style, styles.orig);
     Object.assign($("previewTrans").style, styles.trans);
     $("previewOrig").hidden = !config.showOriginal;
@@ -361,16 +372,14 @@
   document.addEventListener("DOMContentLoaded", function () {
     init();
 
-    if ($("resetAppearanceBtn")) {
-      $("resetAppearanceBtn").addEventListener("click", function () {
-        var defaults = {};
-        APPEARANCE_FIELDS.forEach(function (id) {
-          if (id in DEFAULT_CONFIG) defaults[id] = DEFAULT_CONFIG[id];
-        });
-        fillForm(Object.assign(readForm(), defaults));
-        setStatus("已恢复默认外观，点「保存设置」生效。", "");
-      });
-    }
+    $("movieAppearanceBtn").addEventListener("click", function () {
+      fillForm(Object.assign(readForm(), MOVIE_APPEARANCE));
+      setStatus("已套用观影推荐，点「保存设置」生效。", "");
+    });
+    $("resetAppearanceBtn").addEventListener("click", function () {
+      fillForm(Object.assign(readForm(), Core.normalizeAppearance({})));
+      setStatus("已恢复默认外观，点「保存设置」生效。", "");
+    });
 
     function onAppearanceInput(event) {
       renderPreview();
@@ -379,12 +388,8 @@
         $("subtitlePreview").scrollIntoView({block: "nearest"});
       }
     }
-    ["appearance", "appearanceAdvanced"].forEach(function (id) {
-      if ($(id)) {
-        $(id).addEventListener("input", onAppearanceInput);
-        $(id).addEventListener("change", onAppearanceInput);
-      }
-    });
+    $("appearance").addEventListener("input", onAppearanceInput);
+    $("appearance").addEventListener("change", onAppearanceInput);
 
     // 描边粗细滑块拖动时实时更新旁边数值文本
     if ($("strokeWidth")) {

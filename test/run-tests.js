@@ -5571,14 +5571,18 @@ test("buildSrt：兼容 isolated.js 的 start/end 命名", () => {
   passed++;
   passed += await require("./playback-lifecycle.test.js")();
   passed += await require("./prefetch-runtime.test.js")();
+  require("./position.test.js");
+  passed++;
+  passed += await require("./phrasing.test.js")();
   passed += await require("./readability-quality.test.js")();
   passed += await require("./sentence-grouping.test.js")();
   passed += await require("./quantity.test.js")();
   passed += await require("./compact-planning.test.js").verify();
   passed += await require("./usage-receipts.test.js")();
   // The native runner owns the TAP suites and their counts. A failure in
-  // either must fail this entry point before it prints a green summary.
+  // any of them must fail this entry point before it prints a green summary.
   require("node:child_process").execFileSync(process.execPath, ["--test",
+    "test/lead-time.test.js",
     "test/targeted-repair.test.js", "test/cache-completeness.test.js", "test/transcript-recovery.test.js"],
     { cwd: ROOT, stdio: "inherit" });
   const waitLifecycle = require("./wait-lifecycle.test.js");

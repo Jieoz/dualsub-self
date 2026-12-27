@@ -166,6 +166,39 @@ cases.push(["seek drops old queued work until reentry, without charging a failur
   assert.equal(sent.filter(i=>i===0).length,1);
   assert.equal(state.clipState[0],"done");
 }]);
+cases.push(["an old in-flight block cannot start another request after seek unless still needed",async()=>{
+  for (const mode of ['away','back','export','same-window']) {
+    const {ctx,state,seek}=fixture();
+    const finish=ctx.Core.translateContextBlock, requests=[],receipts=[];
+    let release;
+    const held=new Promise(resolve=>{release=resolve;});
+    ctx.fetchTranslation=async(_url,phase)=>{requests.push(phase);if(phase==='first')await held;};
+    ctx.commitPendingUsage=(_c,pending)=>receipts.push(...pending.splice(0).map(x=>x.phase));
+    ctx.Core.translateContextBlock=async opts=>{
+      if(opts.cues[0].index===1) {
+        await opts.fetchImpl('fixture','first');opts.onUsage({total_tokens:12},'translation');
+        await opts.fetchImpl('fixture','repair');opts.onUsage({total_tokens:8},'repair');
+      }
+      return finish(opts);
+    };
+    seek(0);await flush();assert.deepEqual(requests,['first']);
+    const job=state.srtJob={generation:1,status:'running',completedUnits:0,completedBatches:0};
+    const task=mode==='export' && ctx.translateFullSrtBatch([{idx:1,clip:state.clips[1]}],job,{},'block');
+    seek(mode==='same-window'?1:15);
+    if(mode==='back')seek(0);
+    release();await task;await flush();
+    if(mode==='away') {
+      assert.deepEqual(requests,['first'],'stale follow-up reached the transport');
+      assert.deepEqual(receipts,['translation']);assert.equal(ctx.getBackoff(1).fails,0);
+      assert.equal(state.clipState[1],undefined);assert.equal(state.clipInflight[1],false);
+      seek(1);await flush();assert.deepEqual(requests,['first','first','repair']);
+    } else {
+      assert.deepEqual(requests,['first','repair']);assert.deepEqual(receipts,['translation','repair']);
+      if(task)assert.equal(job.completedBatches,1);
+    }
+    assert.equal(state.clipState[1],'done');
+  }
+}]);
 cases.push(["export survives seek even when sharing queued playback work",async()=>{
   for(const shared of [true,false]) {
     const {ctx,state,gate,sent,seek}=fixture();
@@ -257,6 +290,84 @@ cases.push(["cold landing uses the first-screen path only for the two waiting cl
   state.firstClipReady=true; state.waitPausedAt=null;
   seek(3); await flush();
   assert.deepEqual(modes.find(([i])=>i===3),[3,false]);
+}]);
+cases.push(["budget by playback time: no distant requests on a short visit, no holes on continuation",async()=>{
+  const {ctx,state,drain,sent}=fixture();
+  ctx.currentClipLatencyMs=()=>8000;
+  const clips=state.clips.map((c,i)=>({...c,startMs:30000*i,endMs:30000*(i+1)}));
+  state.clips=clips;
+  state.videoEl.playbackRate=1;
+  ctx.prefetchAround(0,true); drain(); await flush();
+  assert.deepEqual(sent,[0,1],"two minutes of speculative translation for a short visit");
+  state.videoEl.playbackRate=2;
+  ctx.prefetchAround(1000,false); await flush();
+  assert.ok(sent.includes(2),"fast playback must extend lead in media time");
+  state.videoEl.playbackRate=1;
+  for(let ms=2000;ms<720000;ms+=1000) {
+    state.videoEl.currentTime=ms/1000;
+    ctx.prefetchAround(ms,false); await flush();
+    assert.equal(state.clipState[Math.floor(ms/30000)],'done');
+  }
+  assert.deepEqual(sent,clips.map(c=>c.index));
+  ctx.currentClipLatencyMs=()=>60000;
+  assert.deepEqual(Array.from(ctx.playbackPlan(0)),Core.planTranslationWindow({currentIdx:0,clipCount:24,
+    remainMsInCurrent:30000,avgClipDurationMs:30000,requestLatencyMs:60000}).plan);
+}]);
+cases.push(["do not retry a stale distant failure after a seek; resume on return",async()=>{
+  const {ctx,state,timers,sent,seek}=fixture();
+  seek(15); await flush();
+  state.clipState[1]='error'; ctx.ensureRetryScheduler(); ctx.retryTick(); await flush();
+  assert.ok(!sent.includes(1),'left-behind clip retried outside current playback window');
+  assert.equal(timers.has(state.retryTimer),false);
+  seek(1); await flush();assert.equal(sent.filter(i=>i===1).length,1);
+}]);
+cases.push(["stable timeline does not rescan every clip; same-length replacement refreshes stats",async()=>{
+  const {ctx,state}=fixture();let hits=0;
+  state.clips=state.clips.map(c=>({...c,get endMs(){hits++;return c.endMs;}}));
+  const first=ctx.playbackPlan(0);hits=0;
+  for(let i=0;i<30;i++)assert.deepEqual(ctx.playbackPlan(0),first);
+  assert.ok(hits<180,'full clip scan on each tick: '+hits);
+  state.clips=state.clips.map((c,i)=>({...c,startMs:90000*i,endMs:90000*(i+1)}));
+  assert.ok(ctx.playbackPlan(0).length<first.length);
+}]);
+cases.push(["an unchanged rendered pair skips status recomputation but a real change still paints",async()=>{
+  const {v,ctx,state,paint}=renderFixture(); let flags=0;
+  ctx.Core.clipDisplayFlags=(...a)=>{flags++;return Core.clipDisplayFlags(...a)};
+  v.currentTime=95; for(let i=0;i<30;i++)ctx.onRenderTick();
+  assert.ok(flags<=1,'status object per frame: '+flags);
+  let fits=0;ctx.fitSubtitleRows=()=>{fits++;};
+  state.renderUnits=state.renderUnits.map(u=>({...u}));ctx.onRenderTick();
+  assert.equal(fits,0,'rebuilding a distant block must not measure the current pair again');
+  Object.assign(state.renderUnits[0],{tokenStart:3,tokenEnd:6,sourceFingerprint:'new'});
+  ctx.onRenderTick();
+  assert.equal(state.renderer.dataset.sourceFingerprint,'new');
+  assert.equal(state.renderer.dataset.tokenStart,'3');
+  assert.equal(state.renderer.dataset.tokenEnd,'6');
+  assert.deepEqual(paint(),['first','第一屏','a']);
+  state.renderUnits[0].translation='已更新'; ctx.onRenderTick();
+  assert.deepEqual(paint(),['first','已更新','a']);
+  state.renderUnits[0].translation=null;state.clipState[9]='error';ctx.config.showLoading=true;ctx.onRenderTick();
+  assert.equal(paint()[1],'重试中…');
+}]);
+cases.push(["URL identity parsed once per exact route, including empty ids and back navigation",async()=>{
+  let reads=0; const env=vm.createContext({state:{}, location:{href:'https://www.youtube.com/watch?v=abc1234XYZ0'},
+    Core:{pageVideoId:href=>{reads++;return Core.pageVideoId(href);}}});
+  vm.runInContext(src.slice(src.indexOf('  function currentPageVideoId('),src.indexOf('  function manifestIdentity(')),env);
+  const start=env.location.href;
+  for(const url of [start,start+'1','https://www.youtube.com/',start]) {
+    env.location.href=url;for(let i=0;i<50;i++)assert.equal(env.currentPageVideoId(),Core.pageVideoId(url)||'');
+  }
+  assert.equal(reads,4);
+}]);
+cases.push(["fit resets both scales before measuring and does not interleave DOM writes with reads",async()=>{
+  let dirty=true, layouts=0;
+  function measure(w){if(dirty)layouts++;dirty=false;return w;}
+  function row(w){return {get scrollWidth(){return measure(w)},style:{setProperty(k,x){dirty=true;this[k]=x}},classList:{toggle(k,b){dirty=true;this[k]=b}}}}
+  const r={_orig:row(1000),_trans:row(1200),get clientWidth(){return measure(1000);}};
+  const env=vm.createContext({state:{renderer:r}});
+  vm.runInContext(src.slice(src.indexOf('  function fitSubtitleRows('),src.indexOf('  function setupFontObserver(')),env);
+  env.fitSubtitleRows();assert.equal(r._orig.style['--ds-fit-scale'],'0.96');assert.equal(r._trans.style['--ds-fit-scale'],'0.85');
+  assert.equal(r._trans.classList['dualsub-overflow'],true); assert.equal(layouts,1);
 }]);
 async function verify(filter) {
   let passed=0;

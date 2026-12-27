@@ -206,7 +206,7 @@
           var saved = res && res[STORAGE_KEY];
           if (saved && typeof saved === "object") {
             // 平滑迁移旧配置（布尔 stroke/shadow → 新 strokeWidth/shadowStrength），老配置不炸
-            config = Core.migrateConfig(Object.assign({}, DEFAULT_CONFIG, saved));
+            config = Object.assign({}, DEFAULT_CONFIG, Core.migrateConfig(saved));
           }
           resolve(config);
         });
@@ -470,7 +470,13 @@
 
   function currentPageVideoId() {
     try {
-      return Core.pageVideoId(location.href) || "";
+      // 每帧仍读地址；仅在完整 URL 变化时重建 URL/查询参数对象，空 id 也缓存。
+      var href = location.href;
+      if (state.pageHref !== href) {
+        state.pageId = Core.pageVideoId(href) || "";
+        state.pageHref = href;
+      }
+      return state.pageId;
     } catch (e) { return ""; }
   }
 
@@ -1011,6 +1017,20 @@
     var key = clipCacheKey(clip, segmentationMode, identity);
     if (state.translationInflight[key]) return state.translationInflight[key];
 
+    // 跳转只淘汰旧窗口尚未发出的请求，包括规划后的翻译、补译和重试。
+    // 已发出的请求正常结算；回跳或全轨导出仍在等的块继续复用。
+    var batch = state.prefetchBatch;
+    function fetchWhileNeeded(url, options) {
+      var job = state.srtJob;
+      if (batch !== state.prefetchBatch && state.activePrefetchWindow &&
+          state.activePrefetchWindow.indexOf(clip.index) < 0 &&
+          !(job && job.status === "running" && job.waitingClip === clip.index)) {
+        var error = new Error("prefetch evicted after seek");
+        error.code = "PREFETCH_EVICTED";
+        throw error;
+      }
+      return fetchTranslation(url, options);
+    }
     var task = (async function () {
       var context = beginRuntimeRequest();
       var pendingUsage = [];
@@ -1033,6 +1053,9 @@
           if (!identity.apiBaseUrl || !identity.apiModel) throw new Error("translation configuration missing");
           // 仅将紧邻原文作为指代参考，不参与本块时间和位置编号。
           if (state.accessError) throw state.accessError;
+          // 首译等待只认已获并发槽、缓存未命中的翻译；clipInflight 还包括排队者。
+          context.waitClip = clip;
+          context.waitTranslateAt = Date.now();
           var result = await Core.translateContextBlock({
             cues: clip.cues,
             previousSpeech: clip.previousSpeech,
@@ -1048,7 +1071,7 @@
             maxVisualWidth: identity.maxLineChars,
             timeoutMs: Core.TRANSLATE_TIMEOUT_MS,
 
-            fetchImpl: fetchTranslation,
+            fetchImpl: fetchWhileNeeded,
             onUsage: function (usage, phase) {
               pendingUsage.push({ usage: usage, phase: phase });
               // 收到回执即结算，不依赖译文解析、完整性校验或缓存写入成功。
@@ -1062,6 +1085,8 @@
               releaseWaitPause();
             }
             throw err;
+          }).finally(function () {
+            context.waitClip = null;
           });
           return { translated: result };
         }, priority == null ? 20 : priority, clip.index);
@@ -1299,8 +1324,31 @@
   }
 
   function waitGateReady(gate) {
-    return !!(state.clipUnits[gate]?.length &&
-      (gate + 1 >= state.clips.length || state.clipUnits[gate + 1]?.length));
+    var units = state.clipUnits[gate], next = gate + 1;
+    if (!units?.length) return false;
+    if (next >= state.clips.length || state.clipUnits[next]?.length) return true;
+
+    // 只有本次确实暂停的播放才能借余量提前恢复。手动暂停、换播放器、拖动仍等双块。
+    var v = state.waitPausedVideo;
+    if (!state.waitPausedByUs || !v || v !== state.videoEl || v !== videoEl() || !v.paused ||
+        v.seeking || state.seeking || v.ended || state.accessError || state.clipState[gate] !== "done" ||
+        state.clipState[next] !== "pending" || !state.clipInflight[next]) return false;
+    var backoff = getBackoff(next);
+    if (backoff.stopped || backoff.fails || backoff.revives) return false;
+    var request = state.requestControllers.find(function (ctx) {
+      return ctx.waitClip === state.clips[next] && isRuntimeRequestCurrent(ctx);
+    });
+    if (!request) return false;
+
+    var ms = currentTimeMs(), rate = v.playbackRate, latency = state.clipLatencyEwma;
+    if (!Number.isFinite(ms) || ms < 0 || clipIdxAt(ms) !== gate || !Number.isFinite(rate) || rate <= 0 ||
+        !Number.isFinite(latency) || latency <= 0) return false;
+    // 以最早可能缺字幕的位置为界，不把整块时长、重叠或下一块前的空白算进来。
+    var end = Math.min(state.clips[gate].endMs, units[units.length - 1].endMs, state.clips[next].startMs);
+    // 与预取的 15s 短余量、1.5 倍延迟安全量一致；已耗时是慢请求的延迟下界，不能扣掉。
+    var age = Date.now() - request.waitTranslateAt;
+    var required = Math.max(15000, 1.5 * Math.max(latency, age));
+    return age >= 0 && (end - ms) / rate >= required && isClipTranslationComplete(state.clips[gate], units);
   }
 
   function scheduleWaitDeadline() {
@@ -1321,7 +1369,7 @@
       if (gate < 0) { scheduleWaitDeadline(); return; }
       if (waitGateReady(gate)) {
         maybeResumeAfterFirstTranslation(gate);
-        return;
+        if (state.firstClipReady) return; // 复核时余量不足仍要保留截止时间
       }
       var deadEnd = !config.apiBaseUrl || !config.apiModel || !config.apiKey ||
         state.clipState[gate] === "failed" || state.clipState[gate + 1] === "failed" ||
@@ -1337,7 +1385,7 @@
     state.waitGateClipIdx = clipIdx;
     if (!state.seeking && waitGateReady(clipIdx)) {
       maybeResumeAfterFirstTranslation(clipIdx);
-      return;
+      if (state.firstClipReady) return;
     }
     beginWait(clipIdx);
   }
@@ -1372,6 +1420,7 @@
     var idx = plan[0];
     var sameClip = state.currentClipIdx === idx;
     state.currentClipIdx = idx;
+    state.activePrefetchWindow = plan;
     if (!force && !prefetchWindowIncomplete(plan)) {
       if (state.videoEl && state.videoEl.paused) stopPrefetchLoop();
       if (sameClip && Math.abs(ms - state.lastPrefetchMs) < 1000) return;
@@ -1412,6 +1461,7 @@
     }
   }
 
+  var playbackStats = new WeakMap();
   function playbackPlan(ms) {
     var idx = clipIdxAt(ms);
     if (idx < 0) return [];
@@ -1430,25 +1480,32 @@
     // 调度判据收敛到 Core.planTranslationWindow（单一权威 + 可被门禁覆盖）。
     // 所有 block 统一由 planTranslationWindow 决定当前与后续预取，不在调用点旁路。
     // 平均 clip 播放时长 + 实测请求延迟喂给自适应深度：延迟高的模型自动加深窗口。
-    var clipStartList = state.clips.map(function (c) { return c ? c.startMs : NaN; });
-    var avgClipDurMs = null;
-    var validDurs = 0, durSum = 0;
-    for (var di = 0; di < state.clips.length; di++) {
-      var dc = state.clips[di];
-      if (!dc) continue;
-      var dend = dc.endMs != null ? dc.endMs : (dc.cues && dc.cues.length ? dc.cues[dc.cues.length - 1].end : NaN);
-      var dstart = clipStartList[di];
-      if (Number.isFinite(dend) && Number.isFinite(dstart) && dend > dstart) { durSum += dend - dstart; validDurs++; }
+    // 每次换轨/切段都安装新的 clips 数组，稳态复用起点与平均值，不保留历史轨道。
+    var stats = playbackStats.get(state.clips);
+    if (!stats) {
+      var validDurs = 0, durSum = 0;
+      var starts = state.clips.map(function (c) {
+        if (!c) return NaN;
+        var end = c.endMs != null ? c.endMs : (c.cues && c.cues.length ? c.cues[c.cues.length - 1].end : NaN);
+        if (Number.isFinite(end) && Number.isFinite(c.startMs) && end > c.startMs) {
+          durSum += end - c.startMs;
+          validDurs++;
+        }
+        return c.startMs;
+      });
+      stats = { starts: starts, average: validDurs ? Math.round(durSum / validDurs) : null };
+      playbackStats.set(state.clips, stats);
     }
-    if (validDurs) avgClipDurMs = Math.round(durSum / validDurs);
     return Core.planTranslationWindow({
       currentIdx: idx,
       clipCount: state.clips.length,
       remainMsInCurrent: remainMsInCurrent,
-      avgClipDurationMs: avgClipDurMs,
+      avgClipDurationMs: stats.average,
       requestLatencyMs: currentClipLatencyMs(),
       semanticReadyUntilMs: null,
-      clipStartMs: clipStartList,
+      playbackMs: ms,
+      playbackRate: state.videoEl && state.videoEl.playbackRate,
+      clipStartMs: stats.starts,
     }).plan;
   }
 
@@ -1738,6 +1795,9 @@
       var idx = parseInt(ci, 10);
       // 没配 API 的 error 不是瞬态错误，不重试也不让调度器为它空转
       if (!config.apiBaseUrl || !config.apiModel || !config.apiKey) continue;
+      // 拖走后的在途请求可能随后才失败。保留退避记录，回到窗口时恢复；
+      // 不把远处的错误重新派给模型。用户确认的整轨导出有自己的调度器。
+      if (state.activePrefetchWindow && state.activePrefetchWindow.indexOf(idx) < 0) continue;
       var priority = Core.retryPriority(idx, state.currentClipIdx || 0);
       // failed 只在播放接近（当前/下一块）时才有复活资格，远端保持终态；
       // 复活次数耗尽的也不再进候选，否则调度器为它永久空转。
@@ -1913,13 +1973,15 @@
     if (document.getElementById(STYLE_ID)) return;
     var css = [
       ".dualsub-renderer{",
-      "  position:absolute; left:0; right:0; bottom:var(--ds-bottom,90px);",
+      "  position:absolute; inset:0; direction:ltr;",
       "  z-index:60; text-align:center; pointer-events:none;",
       "  display:flex; flex-direction:column; align-items:center; gap:2px;",
-      "  width:100%; padding:0 2%; box-sizing:border-box;",
+      "  padding:0 2%; box-sizing:border-box;",
       "}",
+      SITE.id === "youtube" ? ".html5-video-player:not(.ytp-autohide) > .dualsub-renderer{ --ds-controls:76px; }" : "",
+      SITE.id === "youtube" ? ".html5-video-player.ytp-fullscreen:not(.ytp-autohide) > .dualsub-renderer{ --ds-controls:96px; }" : "",
       ".dualsub-subtitle{",
-      "  display:inline-block; max-width:100%; line-height:1.25;",
+      "  display:inline-block; max-width:100%; line-height:1.25; box-sizing:border-box;",
       "  font-size:calc(var(--ds-fontsize,22px) * var(--ds-fit-scale,1));",
       "  color:var(--ds-color,#fff);",
       "  font-family:var(--ds-fontfamily,'YouTube Noto',Roboto,Arial,sans-serif);",
@@ -1950,8 +2012,9 @@
     if (!r) return;
     var player = playerEl();
     var st = Core.subtitleStyles(config, player ? player.clientHeight : 480);
-    r.style.setProperty("--ds-bottom", config.bottomOffset + "px");
-    r.style.gap = st.container.gap;
+    // 侧距由外层承担，让原有 fitSubtitleRows 直接量到扣除侧距后的宽度。
+    Object.assign(r.style, st.container);
+    r.style.marginInline = st.sideInset;
     r.classList.remove("dualsub-bg");
     [[r._orig, st.orig], [r._trans, st.trans]].forEach(function (pair) {
       var row = pair[0], style = pair[1];
@@ -2011,11 +2074,13 @@
   function fitSubtitleRows() {
     var r = state.renderer;
     if (!r) return;
+    // 先一起复位，再一起测量，不能在读取第二行前写回第一行、再次强制布局。
+    var rows = [r._orig, r._trans].filter(Boolean);
+    rows.forEach(function (row) { row.style.setProperty("--ds-fit-scale", "1"); });
     var available = Math.max(1, r.clientWidth * 0.96);
-    [r._orig, r._trans].forEach(function (row) {
-      if (!row) return;
-      row.style.setProperty("--ds-fit-scale", "1");
-      var natural = row.scrollWidth;
+    var widths = rows.map(function (row) { return row.scrollWidth; });
+    rows.forEach(function (row, i) {
+      var natural = widths[i];
       // 字号只做小幅安全调整；0.85 以下属于分段失败，必须显式标记，不能用小字掩盖。
       var scale = natural > available ? Math.max(0.85, available / natural) : 1;
       row.style.setProperty("--ds-fit-scale", String(Math.round(scale * 1000) / 1000));
@@ -2383,6 +2448,14 @@
     // 译文跨 cue 或在 cue 内换屏时，原文跟随同一屏。未翻好的单元已按源 cue 铺好。
     var sourceText = unit.originalText || "";
     var st = state.accessError && !trans ? "failed" : state.clipState[unit.clipIdx];
+    // 高帧率下同屏不构造临时字符串和显示状态对象。不能只比较下标：
+    // 缓存回填、错误恢复和同片重切可能在原位置替换文字、时间轴或身份。
+    if (lastRenderedKey && lastRenderedKey.id === unit.unitId &&
+        lastRenderedKey.fingerprint === unit.sourceFingerprint &&
+        lastRenderedKey.start === unit.tokenStart && lastRenderedKey.end === unit.tokenEnd &&
+        lastRenderedKey.source === sourceText && lastRenderedKey.trans === trans &&
+        lastRenderedKey.status === st && lastRenderedKey.cap === capRetrying &&
+        lastRenderedKey.mode === state.segmentationMode) return;
     // 未翻好时的指示标记（纯函数，见 core.clipDisplayFlags，便于单测）：
     //  - 有译文 → 都 false。
     //  - 无译文 + failed(达 maxFails) → 显「翻译失败」。
@@ -2398,11 +2471,9 @@
     var pending = flags.pending;
     var retrying = !!flags.retrying;
 
-    // 命中键：单元下标 + 双语文本 + 状态标记。键未变 → 不动 DOM（idle 零开销）
-    var stTag = pending ? "p" : failed ? "f" : retrying ? "e" : capRetrying ? "r" : "";
-    var key = unitIdx + ":" + sourceText + ":" + (trans || "") + ":" + stTag;
-    if (key === lastRenderedKey) return;
-    lastRenderedKey = key;
+    lastRenderedKey = { id: unit.unitId, fingerprint: unit.sourceFingerprint,
+      start: unit.tokenStart, end: unit.tokenEnd, source: sourceText, trans: trans,
+      status: st, cap: capRetrying, mode: state.segmentationMode };
     state.renderer.dataset.unitId = unit.unitId || "";
     state.renderer.dataset.tokenStart = String(unit.tokenStart);
     state.renderer.dataset.tokenEnd = String(unit.tokenEnd);

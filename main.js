@@ -232,6 +232,18 @@
     } catch (e) { console.warn("[dualsub] route check failed", e); }
   }
 
+  // 对白可能从首帧开始。沿用轮询的轨道来源、签名去重和未就绪处理，
+  // 在播放器开始播放时同步检查一次；不等待下一轮，也不暂停未确认有轨的视频。
+  function onVideoStart(event) {
+    if (event.target?.tagName !== "VIDEO") return;
+    var player = document.querySelector("#movie_player");
+    if (!player?.contains(event.target) || player.classList.contains("ad-showing")) return;
+    checkRoute();
+    poll();
+  }
+  window.addEventListener("play", onVideoStart, true);
+  window.addEventListener("playing", onVideoStart, true);
+
   // 1.5 秒轮询。manifest 就绪时刻直接决定首字幕时刻：轮询 3s 时实测
   // 播放器就绪慢的页面要 20-30s 才拿到轨道（用户面前干瞪眼）；
   // 1.5s 把平均落地提前 ~0.75s、最坏提前 ~1.5s，轮询本身只是读播放器

@@ -45,10 +45,47 @@ module.exports = async function checkAppearance(cdp, sessionId) {
     const single = [style(orig).display,style(trans).fontSize,style(trans).fontFamily,style(trans).fontWeight,style(trans).textShadow,style(trans).backgroundColor];
     await save({showOriginal:true});
     const resumed=[!!orig.innerText,!!trans.innerText];
+    // Save via the same paused listener; measure glyphs as well as the row boxes.
+    function bounds() {
+      const p = host.getBoundingClientRect();
+      const rows = [orig, trans].map(el => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const text = range.getBoundingClientRect(), box = el.getBoundingClientRect();
+        if (!text.width || !text.height || text.left < p.left || text.right > p.right ||
+            text.top < p.top || text.bottom > p.bottom || box.top < p.top || box.bottom > p.bottom) {
+          throw Error(`clipped ${el.className}: ${JSON.stringify({text, box, player:p})}`);
+        }
+        return box;
+      });
+      return {top:Math.min(...rows.map(r => r.top)) - p.top, bottom:p.bottom - Math.max(...rows.map(r => r.bottom)),
+        left:rows.map(r => r.left - p.left), right:rows.map(r => p.right - r.right)};
+    }
+    host.style.height = '480px';
+    await save({subtitlePosition:'top', subtitleAlign:'left', bottomOffset:30, sideMargin:36,
+      shadowStrength:'custom', shadowX:-3, shadowY:1, shadowBlur:5, background:true});
+    const top = bounds(), shadow = style(trans).textShadow;
+    await save({subtitlePosition:'middle', subtitleAlign:'center'});
+    const middle = bounds();
+    await save({subtitlePosition:'bottom', subtitleAlign:'right', bottomOffset:12, avoidControls:true});
+    const controls = bounds();
+    host.classList.add('ytp-autohide');
+    const hiddenBar = bounds();
+    host.classList.remove('ytp-autohide');
+    const shownAgain = bounds();
+    await save({avoidControls:false});
+    const manual = bounds();
+    host.style.height = '180px';
+    host.style.width = '480px';
+    for (const subtitlePosition of ['top', 'bottom']) {
+      await save({subtitlePosition, bottomOffset:400, sideMargin:200, lineGap:24});
+      bounds();
+    }
+    const positions = {top, shadow, middle, controls, hiddenBar, shownAgain, manual, paused:v.paused};
     const kept=JSON.stringify(saved)===JSON.stringify((await send('export-srt')).units);
     const delta=calls()-before;
     await save({enabled:false});
-    return {active,unmasked,masked,sizes,details,resized,single,resumed,delta,kept,disabled:visible(),cc:host.querySelector('button.ytp-subtitles-button').getAttribute('aria-pressed')};
+    return {active,unmasked,masked,sizes,details,resized,single,resumed,delta,kept,positions,disabled:visible(),cc:host.querySelector('button.ytp-subtitles-button').getAttribute('aria-pressed')};
   }
   const out=await cdp.send('Runtime.evaluate',{expression:`(${exercise})()`,returnByValue:true,awaitPromise:true},sessionId);
   if(out.exceptionDetails) throw new Error(out.exceptionDetails.exception?.description || out.exceptionDetails.text);
@@ -64,4 +101,15 @@ module.exports = async function checkAppearance(cdp, sessionId) {
   assert.deepEqual(r.single,['none','27px','Arial','400','none','rgba(0, 0, 0, 0)']);
   assert.deepEqual(r.resumed,[true,true]);assert.equal(r.delta,0);assert.equal(r.kept,true);
   assert.deepEqual(r.disabled,[true,true,true,true,true,true,false]);assert.equal(r.cc,'true');
+  const {top, shadow, middle, controls, hiddenBar, shownAgain, manual, paused} = r.positions;
+  assert.equal(paused,true);
+  assert.equal(top.top,30);
+  assert.ok(top.left[0] >= 36 && Math.abs(top.left[0]-top.left[1]) < 1);
+  assert.match(shadow,/rgba\(3, 24, 41, 0.75\) -3px 1px 5px/);
+  assert.ok(Math.abs(middle.top-middle.bottom) < 1 && middle.left.every((x,i)=>Math.abs(x-middle.right[i]) < 1));
+  assert.ok(controls.right[0] >= 36 && Math.abs(controls.right[0]-controls.right[1]) < 1);
+  assert.ok(controls.bottom >= 64);
+  assert.equal(hiddenBar.bottom,12);
+  assert.equal(shownAgain.bottom,controls.bottom);
+  assert.equal(manual.bottom,12);
 };

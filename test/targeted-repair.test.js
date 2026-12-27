@@ -270,6 +270,22 @@ function trial(outputs, extra={}) {
     }});
   return {done, sent, receipts};
 }
+test('short Japanese responses are complete utterances, not four-word fragments',async()=>{
+  const cues=cuesOf(['こんにちは.', 'おそうか.', 'いいですね.', 'はそうですね.', 'そうですか.']);
+  const lines=['你好','是吗','不错','是啊','是吗'];
+  const r=trial([screens(lines)],{cues});
+  const out=await r.done;
+  assert.equal(r.sent.length,1);
+  assert.deepEqual(out.units.map(u=>u.translation),lines);
+  assert.deepEqual(out.units.map(u=>[u.startMs,u.endMs]),cues.map(c=>[c.start,c.end]));
+});
+test('a reply cannot excuse a missing object, wrong reaction, negation or continuation',async()=>{
+  for (const [source,text] of [['今日は魚を食べました.','是啊'],['いいですね.','功率'],['よくないですね.','不错'],['いいですね','好啊'],['What we really need.','好啊']]) {
+    const cues=cuesOf([source]);const bad=screens([text]);
+    const r=trial([bad,bad,bad],{cues});
+    await assert.rejects(r.done,/只剩|半个词组/);
+  }
+});
 test('a real overlong merge gets a complete, balanced retry example with all endpoints',async()=>{
   const source=['how one layer influences the next','or how training','works',"let's just talk about why it's even reasonable",'to expect a layered structure like this to behave','intelligently.','Yes.'];
   const cues=cuesOf(source);cues.slice(3).forEach(c=>{c.start+=900;c.end+=900});
