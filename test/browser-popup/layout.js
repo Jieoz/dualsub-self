@@ -279,7 +279,55 @@ async function checkAppearance(frame, width) {
   input("backgroundOpacity", "37");
   check(style("subtitlePreview").gap === "12px" && style("previewTrans").backgroundColor === "rgba(34, 17, 0, 0.37)" &&
     /rgba\(3, 24, 41, 0.64\)/.test(style("previewOrig").textShadow), "行距/阴影/背景未实时反映在预览");
+  check($("subtitlePosition") && $("subtitleAlign") && $("movieAppearanceBtn"), "缺少字幕位置、对齐或观影推荐");
+  $("movieAppearanceBtn").click();
+  check(d.body.getBoundingClientRect().height <= 600 && visible("saveBtn"), "推荐提示将保存按钮挤出弹窗");
+  check($("fontSize").value === "18" && $("fontWeight").value === "400" && $("fontColor").value === "#ffffff" &&
+    $("transFontSize").value === "24" && $("transFontWeight").value === "600" && $("transColor").value === "#7fdfff" &&
+    $("showOriginal").checked && $("transOnTop").checked && box("previewTrans").bottom <= box("previewOrig").top &&
+    style("previewTrans").backgroundColor === "rgba(0, 0, 0, 0.45)" && !$("hideNativeCaptions").checked &&
+    $("apiBaseUrl").value === "https://gw.example/v1", "观影推荐不符或改动了非样式设置");
+  input("subtitlePosition", "top");
+  input("subtitleAlign", "left");
+  input("bottomOffset", "12");
+  input("sideMargin", "24");
+  const left = box("previewTrans").left - box("subtitlePreview").left;
+  const top = box("previewTrans").top - box("subtitlePreview").top;
+  input("subtitlePosition", "middle");
+  input("subtitleAlign", "right");
+  check(left > 0 && box("previewTrans").left > box("subtitlePreview").left + left &&
+    box("previewTrans").top - box("subtitlePreview").top > top, "切换位置后预览未移动");
+  $("avoidControls").click();
+  $("appearanceAdvanced").open = true;
+  input("shadowStrength", "custom");
+  input("shadowX", "-4");
+  input("shadowY", "2");
+  input("shadowBlur", "6");
+  input("shadowColor", "#031829");
+  input("shadowOpacity", "64");
+  $("shadowBlur").scrollIntoView({block:"center"});
+  check(["shadowX", "shadowY", "shadowBlur", "previewOrig", "previewTrans"].every(visible), "阴影控件或预览不可见");
+  check(["previewTrans", "previewOrig"].every(id => style(id).textShadow === "rgba(3, 24, 41, 0.64) -4px 2px 6px"), "自定义阴影未更新");
+  input("shadowStrength", "none");
+  check(style("previewOrig").textShadow === "none", "关阴影未生效");
+  input("shadowStrength", "custom");
+  check(content.scrollWidth <= content.clientWidth && d.documentElement.scrollWidth <= width, "自定义阴影横向溢出");
+  let saved, sent;
+  w.chrome.storage.local.set = (obj, cb) => { saved = obj["dualsub:https://www.youtube.com"]; cb(); };
+  const send = w.chrome.tabs.sendMessage;
+  w.chrome.tabs.sendMessage = (id, msg, cb) => {
+    if (msg.type === "set-config") sent = msg.config;
+    send(id, msg, cb);
+  };
+  $("saveBtn").click();
+  await new Promise(resolve => w.setTimeout(resolve, 0));
+  check(saved && sent && JSON.stringify(saved) === JSON.stringify(sent) && sent.subtitlePosition === "middle" &&
+    sent.subtitleAlign === "right" && sent.bottomOffset === 12 && sent.sideMargin === 24 && !sent.avoidControls &&
+    sent.shadowStrength === "custom" && sent.shadowX === -4 && sent.shadowY === 2 && sent.shadowBlur === 6,
+    "保存时外观丢失或与发给播放器的内容不一致");
   $("resetAppearanceBtn").click();
+  check($("subtitlePosition").value === "bottom" && $("subtitleAlign").value === "center" && $("avoidControls").checked &&
+    $("bottomOffset").value === "90" && $("sideMargin").value === "0" && $("shadowX").value === "0", "位置或阴影未恢复");
   const defaults = w.DualsubCore.DEFAULT_CONFIG;
   check($("lineGap").value === String(defaults.lineGap) && $("shadowStrength").value === defaults.shadowStrength &&
     !$("background").checked && $("hideNativeCaptions").checked && $("apiBaseUrl").value === "https://gw.example/v1" &&

@@ -14,6 +14,26 @@ const pressure = ["At 2,500 millitorr,", "roughly 0.05 psi."];
 const good = ["气压为2500毫托", "约合0.05磅/平方英寸"];
 async function verify() {
   const cases = [];
+  cases.push(["repeated counts must be supported on both screens without excusing duplicated words", () => {
+    function strict(a, b, x, y) {
+      const pieces = [a,b].map((sourceText,i)=>({sourceText,alias:'u'+i,tokenStart:4*i,tokenEnd:4*i+4}));
+      return Core.parseScreenCoverageResponse(JSON.stringify(screensOf(x,y)),pieces,{strictSoft:true});
+    }
+    const a='There are 13,000 switches.', b='13,000 knobs change the settings.';
+    const x='这里有13,000 个开关', y='13000个旋钮用来调节';
+    assert.equal(strict(a,b,x,y).length,2);
+    assert.equal(strict('Buy 240000 chairs.', '240,000 lamps arrive later.', '购买240000把椅子', '240,000盏灯稍后到货').length,2);
+    for (const bad of ['The knobs turn.', '113000 knobs.', '13,000.5 knobs.', '-13000 knobs.', 'X13000 knobs.', '13,000 and 13,000 more.']) {
+      assert.throws(()=>strict(a,bad,x,y),/重复/);
+    }
+    for (const bad of ['有13.000个开关','有负13000个开关','有113000个开关','有13,000个和13000个开关']) {
+      assert.throws(()=>strict(a,b,bad,y),/重复/);
+    }
+    assert.throws(()=>strict(a,b,'13000个开关用于调节音量','13000个旋钮用于调节音量'),/重复/);
+    assert.throws(()=>strict(a,b,'这里有13000个开关','13000个开关供调节'),/重复/);
+    assert.throws(()=>strict('13,000 watts.', '13,000 volts.', '13000瓦功率', '13000安电流'),/quantity/);
+    assert.throws(()=>parse(['13,000 watts.', '13,000 volts.'], '13000瓦功率', '13000瓦电压'),/quantity/);
+  }]);
   cases.push(["pixel dimensions stay in order on their source screen, not on the preceding object",()=>{
     const source=['for me a program that takes in a grid of','28x28 pixels like this and outputs a'];
     for (const bad of [['它接收28×28像素网格','并输出一个'],['它接收28x28像素网格','28乘28像素，并输出一个'],['接收网格','并输出一个']]) {

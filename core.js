@@ -1876,14 +1876,21 @@
     transFontSize: 0,
     lineGap: 2,
     hideNativeCaptions: true,
-    bottomOffset: 90, // px，距播放器底部
+    subtitlePosition: "bottom",
+    subtitleAlign: "center",
+    bottomOffset: 90, // px，保留旧键名。顶部/底部距对应边缘；居中时不偏移。
+    sideMargin: 0, // px，在原有 2% 安全区之外额外留白
+    avoidControls: true,
     fontColor: "#ffffff",
     transColor: "#7fdfff", // 译文颜色
     stroke: true, // 描边（旧布尔开关，保留做向后兼容；新配置改用 strokeWidth）
     shadow: true, // 阴影（旧布尔开关，保留做向后兼容；新配置改用 shadowStrength）
     strokeWidth: 1.2, // px，描边粗细（范围 0–3，0=无描边）。0 即关闭描边，无需 class 开关
     strokeColor: "#000000", // 描边颜色
-    shadowStrength: "medium", // 阴影强度："none"|"weak"|"medium"|"strong"
+    shadowStrength: "medium", // "none"|"weak"|"medium"|"strong"|"custom"
+    shadowX: 0,
+    shadowY: 1,
+    shadowBlur: 3,
     shadowColor: "#000000",
     shadowOpacity: 100,
     background: false, // 背景框
@@ -2004,22 +2011,29 @@
       transFontFamily: family(c.transFontFamily), transFontWeight: weight("transFontWeight"),
       transFontSize: Number(c.transFontSize) > 0 ? number("transFontSize", 10, 60) : 0,
       fontColor: color("fontColor"), transColor: color("transColor"),
+      subtitlePosition: ["top", "middle", "bottom"].includes(c.subtitlePosition) ? c.subtitlePosition : d.subtitlePosition,
+      subtitleAlign: ["left", "center", "right"].includes(c.subtitleAlign) ? c.subtitleAlign : d.subtitleAlign,
+      sideMargin: number("sideMargin", 0, 200), avoidControls: flag("avoidControls"),
       bottomOffset: number("bottomOffset", 0, 400), lineGap: number("lineGap", 0, 24),
       strokeWidth: normalizeStrokeWidth(c.strokeWidth, c.stroke === false ? 0 : d.strokeWidth), strokeColor: color("strokeColor"),
-      shadowStrength: Object.prototype.hasOwnProperty.call(SHADOW_PRESETS, strength) ? strength : d.shadowStrength,
+      shadowStrength: strength === "custom" || Object.prototype.hasOwnProperty.call(SHADOW_PRESETS, strength) ? strength : d.shadowStrength,
+      shadowX: number("shadowX", -12, 12), shadowY: number("shadowY", -12, 12), shadowBlur: number("shadowBlur", 0, 24),
       shadowColor: color("shadowColor"), shadowOpacity: number("shadowOpacity", 0, 100),
       background: flag("background"), backgroundColor: color("backgroundColor"), backgroundOpacity: number("backgroundOpacity", 0, 100),
       showOriginal: flag("showOriginal"), transOnTop: flag("transOnTop"), hideNativeCaptions: flag("hideNativeCaptions"),
     };
   }
 
-  function subtitleStyles(input, playerHeight) {
+  function subtitleStyles(input, playerHeight, previewHeight) {
     var c = normalizeAppearance(input);
     function rgba(hex, opacity) {
       var rgb = hex.slice(1).match(/../g).map(function (v) { return parseInt(v, 16); });
       return "rgba(" + rgb.join(", ") + ", " + opacity / 100 + ")";
     }
-    var shadow = c.shadowOpacity ? shadowCss(c.shadowStrength).replace(/#000/g, rgba(c.shadowColor, c.shadowOpacity)) : "none";
+    var shadow = c.shadowStrength === "custom"
+      ? c.shadowX + "px " + c.shadowY + "px " + c.shadowBlur + "px #000"
+      : shadowCss(c.shadowStrength);
+    shadow = c.shadowOpacity ? shadow.replace(/#000/g, rgba(c.shadowColor, c.shadowOpacity)) : "none";
     function row(trans) {
       return {
         fontSize: computeFontPx(playerHeight, (trans && c.transFontSize) || c.fontSize) + "px",
@@ -2031,7 +2045,27 @@
         padding: c.background ? "1px 8px" : "0", borderRadius: c.background ? "4px" : "0",
       };
     }
-    return { orig: row(false), trans: row(true), container: { gap: c.lineGap + "px" } };
+    var orig = row(false), trans = row(true);
+    // 小预览只缩放边距，不缩放样字或行距。按两行最大占高留足空间，
+    // 大偏移在矮播放器内自动收回；显隐控制栏只由播放器的 CSS 变量驱动。
+    var height = playerHeight > 0 ? playerHeight : FONT_BASE_HEIGHT;
+    var scale = previewHeight ? previewHeight / height : 1;
+    var rows = parseFloat(trans.fontSize) * 1.25 + (c.background ? 2 : 0);
+    if (c.showOriginal) rows += parseFloat(orig.fontSize) * 1.25 + (c.background ? 2 : 0) + c.lineGap;
+    var limit = Math.max(0, Math.floor((previewHeight || height) - rows - 4));
+    var offset = Math.min(limit, Math.max(4, Math.round(c.bottomOffset * scale))) + "px";
+    var bottom = c.avoidControls ? "min(" + limit + "px, max(" + offset + ", var(--ds-controls, 0px)))" : offset;
+    return {
+      orig: orig, trans: trans,
+      sideInset: "min(12%, " + Math.round(c.sideMargin * scale) + "px)",
+      container: {
+        gap: c.lineGap + "px", textAlign: c.subtitleAlign,
+        alignItems: { left: "flex-start", center: "center", right: "flex-end" }[c.subtitleAlign],
+        justifyContent: { top: "flex-start", middle: "center", bottom: "flex-end" }[c.subtitlePosition],
+        paddingTop: c.subtitlePosition === "top" ? offset : "0",
+        paddingBottom: c.subtitlePosition === "bottom" ? bottom : "0",
+      },
+    };
   }
 
   function toInt(v, dflt) {
@@ -3330,6 +3364,16 @@
     });
   }
 
+  // 日语时钟逐字编号，不能把「こんにちは」的五个字当作五个内容词。
+  // 只认独立整句且双侧言语功能对应的短答，不把「不错」等变成全局白名单。
+  function pairedJapaneseReply(source, text) {
+    var line = source.replace(SENTENCE_FINAL_RE, "");
+    if (line === "こんにちは") return /^(?:你好|您好)$/.test(text);
+    if (/^[あおはえ]?そう(?:です)?か$/.test(line)) return /^(?:是吗|对吗|是嘛)$/.test(text);
+    if (/^[あおはえ]?そう(?:です)?ね$/.test(line)) return /^(?:是啊|对啊|对呀|是呀|没错)$/.test(text);
+    return /^[あお]?いい(?:です)?ね$/.test(line) && /^(?:好啊|好呀|真好|不错|挺好|好呢|好哇)$/.test(text);
+  }
+
   /**
    * 校验 {screens:[{from,to,text}]}：按 piece 顺序首尾相接、恰好覆盖一次。
    * 内容违规（中文单位不合格）在 lenient 时只把该屏置空（回退原文），不连坐整个 clip。
@@ -3538,7 +3582,8 @@
           while (sentenceEnd + 1 < pieces.length && !pieces[sentenceEnd].endsSentence && !pieces[sentenceEnd].pauseAfter) sentenceEnd++;
           sourceRepeated = sourceHasRepeatedPhrase(joinRestoredWords(pieces.slice(sentenceStart, sentenceEnd + 1).map(function (p) { return p.sourceText; })));
         }
-        if (repeated.length >= 6 && !sourceRepeated) {
+        if (repeated.length >= 6 && !sourceRepeated &&
+            !sharedScreenCount(repeated, pieces, left, to, text)) {
           problem(out[out.length - 1].from, to, "相邻屏重复" + (/^\p{Script=Han}{6,12}$/u.test(repeated) ? "了「" + repeated + "」" : "") + "，按原文归位", "screen coverage soft: 第 " + out.length + "、" + (out.length + 1) + " 屏重复了「" + repeated + "」，每段意思只能出现在它对应原文所在的那一屏");
         }
         var haveMs = Number(pieces[to].endMs) - Number(pieces[from].startMs);
@@ -3583,6 +3628,7 @@
       // 首轮带原因重试；独立回答、句末短句和前面已判过的孤词不重复报。
       var han = (String(s.text || "").match(/\p{Script=Han}/gu) || []).length;
       var danglingPrevious = sameSentence && !standaloneReply(prev.text) && /的$/.test(prev.text);
+      if (!sameSentence && p.endsSentence && pairedJapaneseReply(p.sourceText, fragment)) return;
       if (p.tokenEnd - p.tokenStart >= 4 && han > 0 && han <= 2 &&
           (!endsWithSentenceFinal(s.text) || danglingPrevious)) {
         problem(sameSentence ? prev.from : s.from, s.to, "像半个词组，译全动作和对象，避免悬空", "screen coverage soft: 第 " + (i + 1) + " 屏「" + s.text + "」只剩 " + han +
@@ -3624,6 +3670,25 @@
       }
     }
     return false;
+  }
+
+  // 去标点后的公共串可能只是两边各自说出的同一计数。只对原文和译文各有
+  // 一个独立、相同的整数做归因；去掉计数后再查串话，量值校验仍独立执行。
+  function sharedScreenCount(run, pieces, left, to, text) {
+    var match = /^(\d+)个?$/.exec(run);
+    if (!match) return false;
+    function withoutCount(line, marker) {
+      var number = /(?<![a-z0-9_.+−负-])(?:\d{1,3}(?:,\d{3})+|\d+)(?![a-z0-9_%]|[.,]\d)/i.exec(line);
+      if (!number || number[0].replace(/,/g, "") !== match[1]) return null;
+      var rest = line.slice(0, number.index) + marker + line.slice(number.index + number[0].length);
+      return /\d/.test(rest) ? null : rest;
+    }
+    function source(i, j) {
+      return pieces.slice(i, j + 1).map(function (p) { return p.sourceText; }).join(" ");
+    }
+    if (!withoutCount(source(left.from, left.to), "|") || !withoutCount(source(left.to + 1, to), "|")) return false;
+    var a = withoutCount(left.text, "|"), b = withoutCount(text, "#");
+    return a && b && longestCommonRun(a, b).length < 6;
   }
 
   function longestCommonRun(a, b) {
@@ -4153,7 +4218,7 @@
    * 必须走同一个函数。此前管线只接在网络路径，缓存命中直接用物化结果 —— 同一 clip
    * 首播与重播显示不同，harness 只能手抄一份管线去比对。
    *
-   * 合并处理的是算术（字数 vs 毫秒，Netflix 简中 9 字/秒），语感断点仍归模型。
+   * 合并处理的是算术；最后只在中英两侧都有明确切口时重排悬空的短定语。
    */
   function materializeReadableSemanticUnits(segments, cues, opts) {
     opts = opts || {};
@@ -4165,12 +4230,78 @@
     var pauses = longPauseRanges(cues, pauseMs).concat(longPauseRanges(timeline.tokens || timeline, pauseMs));
     // 收尾顺序固定：合并读不完的屏 → 借静音 → 桥接 ≤600ms 屏间空洞 → 去重叠兜底。
     // 桥接只处理借完静音后仍剩下的句间短缝（语义重组的屏界 ≠ 源 cue 界）。
-    return enforceDisplayMonotonicity(
+    var display = enforceDisplayMonotonicity(
       bridgeDisplayGaps(
         extendIntoSilence(mergeUnreadableUnits(mergeOrphanUnits(units, { maxVisualWidth: opts.maxVisualWidth, pauses: pauses }), { maxVisualWidth: opts.maxVisualWidth, pauses: pauses }), pauses,
           { blockEndMs: Number(lastCue && lastCue.end) || 0 }),
         { blockEndMs: Number(lastCue && lastCue.end) || 0, pauses: pauses }),
       Math.max(1, Math.floor(Number(opts.minDisplayMs) || BLOCK_MIN_DISPLAY_MS)));
+    var out = [];
+    for (var i = 0; i < display.length; i++) {
+      var pair = reflowPairedScreens(display[i], display[i + 1], timeline.tokens || timeline, pauses, opts);
+      if (!pair) out.push(display[i]);
+      else { out.push.apply(out, pair); i++; }
+    }
+    return out;
+  }
+
+  // 只对齐两种语言均有明确语法锚点的切口，保留原生词钟、合屏、停顿和签名片段。
+  function reflowPairedScreens(a, b, tokens, pauses, opts) {
+    if (!b || !a.unitId || !b.unitId || a.sentenceEnd || a.tokenEnd !== b.tokenStart ||
+        a.endMs !== b.startMs || !b.translation || !/[，,]/u.test(a.translation)) return null;
+    var left = /^([\p{Script=Han}]{3,}[，,])([\p{Script=Han}]{0,6})$/u.exec(a.translation);
+    if (!left || /\d/.test(quantityTranslation(left[2])) || /[不没未却但]|并非|然而/u.test(a.translation)) return null;
+    var cut, head, right;
+    if (/^As (?:the|our|these|those|this) [a-z]+ (?:shows?|suggests?|indicates?|demonstrates?|implies?) [a-z]+$/i.test(a.originalText) &&
+        /^[a-z]+ (?:is|are|was|were|has|have|can|will) /i.test(b.originalText) &&
+        /^[\p{Script=Han}]{2,4}$/u.test(left[2]) && /^\p{Script=Han}{2,}/u.test(b.translation)) {
+      // 引导语后紧接复合主语，把被切走的修饰词还给主语。
+      cut = a.tokenEnd - 1;
+    } else {
+      // 并列动作在译文可能省略，也可能落在「，…时的 | 属性很…」中间。
+      if ((left[2] && !/^\p{Script=Han}{2,4}时的$/u.test(left[2])) ||
+          !/^[a-z]+(?:['’][a-z]+)?(?: [a-z]+){2,} and [a-z]+ed (?:at|in|with) (?:an?|the)$/i.test(a.originalText)) return null;
+      head = /^([a-z]+(?: [a-z]+){1,3}?)(?: of (.+))?$/i.exec(b.originalText);
+      right = /^([\p{Script=Han}]{2,6}(?:很|极|偏|较|非常|特别|相当|十分)[\p{Script=Han}]{1,6})(?:([，,])(.+))?$/u.exec(b.translation);
+      if (!head || !right || !!head[2] !== !!right[3] || /[不没未却但]|并非|然而/u.test(right[1]) ||
+          /\b(?:and|or|but|if|not|no|without|than|of|which|that|because)\b/i.test(head[1])) return null;
+      cut = a.tokenEnd - 4;
+    }
+    var span = tokens.slice(a.tokenStart, b.tokenEnd);
+    if (span.some(function (t, i) {
+      return t.nativeTiming || /\s/.test(t.text) || (i + 1 < span.length &&
+        (t.sentenceEnd || endsWithSentenceFinal(t.text) || t.endMs !== span[i + 1].startMs));
+    }) || pauses.some(function (p) { return p[0] < b.endMs && p[1] > a.startMs; })) return null;
+
+    // 右侧有解释性读数时，双语尾部都必须恰好是同一个完整量值，不能截去限定语。
+    if (head && head[2]) {
+      var value = right[3].replace(/^(?:只有|仅有|仅为|为|高达|达到)/u, "").replace(/[，,。.!！?？]$/u, "");
+      var en = measuredQuantities(head[2]), zh = measuredQuantities(value);
+      if (en.length !== 1 || zh.length !== 1 || en[0].key !== zh[0].key ||
+          en[0].text !== head[2] || zh[0].text !== value) return null;
+    }
+    var width = Math.max(8, Math.floor(Number(opts.maxVisualWidth) || TRANSLATION_DISPLAY_MAX_WIDTH));
+    function screen(unit, from, to, text) {
+      var source = joinRestoredWords(tokens.slice(from, to).map(function (t) { return t.text; }));
+      var start = tokens[from].startMs, end = tokens[to - 1].endMs;
+      var sw = semanticDisplayWidth(source), tw = semanticDisplayWidth(text);
+      // 新屏至少一秒；英语最多 20 字符/秒，中文沿用既有阅读预算。不借邻屏时间。
+      if (sw > SOURCE_DISPLAY_MAX_WIDTH || tw > width || to - from > SEMANTIC_MAX_TOKENS ||
+          end - start < Math.max(1000, sw * 50, Math.ceil(tw / 2) * READING_MS_PER_CHAR)) return null;
+      return Object.assign({}, unit, { unitId: unit.unitId + ":p" + from + "-" + to,
+        tokenStart: from, tokenEnd: to, srcStart: from + 1, srcEnd: to, originalText: source,
+        startMs: start, endMs: end, translation: text, sentenceEnd: to === b.tokenEnd && b.sentenceEnd, displayOverflow: false });
+    }
+    var first = screen(a, a.tokenStart, cut, left[1]);
+    if (!first || first.startMs !== a.startMs || tokens[b.tokenEnd - 1].endMs !== b.endMs) return null;
+    var rest = screen(b, cut, b.tokenEnd, left[2] + b.translation);
+    if (rest) return [first, rest];
+    // 两屏放不下才尝试第三屏；of 和逗号后的解释性读数一起留给尾屏。
+    if (!head || !head[2]) return null;
+    var tail = b.tokenStart + head[1].split(" ").length;
+    var middle = screen(b, cut, tail, left[2] + right[1] + right[2]);
+    var last = screen(b, tail, b.tokenEnd, right[3]);
+    return middle && last ? [first, middle, last] : null;
   }
 
   /**
@@ -4495,10 +4626,32 @@
     // 为前一个主语与谓语合屏留出空间，即使当前两片本身可以合并。
     var coordination = /\b(?:and|or|but) (?:the|an?)$/i.test(a.content) &&
       /^[a-z]+ (?:is|are|was|were|will|can|[a-z]+s)\b/i.test(b.content);
-    if (!coordination && semanticDisplayWidth(a.content + " " + b.content) <= SOURCE_DISPLAY_MAX_WIDTH) return false;
+    var measuredObject = /\b(?:an?|the) [a-z]+ of$/i.test(a.content) && /^\d/.test(b.content) &&
+      measuredQuantities(b.content).some(function (m) { return m.start === 0; });
+    if (!coordination && !measuredObject && semanticDisplayWidth(a.content + " " + b.content) <= SOURCE_DISPLAY_MAX_WIDTH) return false;
     var cut = a.tokens.length;
     // 右片扩成完整宾语后，左边极短的谓语可能失去合并余量。动名词应跟随谓语。
     if (coordination) cut -= 2;
+    else if (measuredObject) cut -= 3;
+    else if (/^into$/i.test(a.tokens[cut - 2]?.text) &&
+        (SPOKEN_DIGITS.includes(a.tokens[cut - 1].text.toLowerCase()) || /^\d+$/.test(a.tokens[cut - 1].text)) &&
+        /^(?:[a-z]+ )?[a-z]+s\b/i.test(b.content)) cut--;
+    else if (/\b(?:before|after|until|when) (?:the|an?)$/i.test(a.content) &&
+        /^[a-z]+ (?:starts?|stops?|begins?|ends?|becomes?|is|are|was|were)\b/i.test(b.content)) {
+      var clause = a.content.split(/\s+/).slice(-2).join(" ") + " " + b.content;
+      cut -= semanticDisplayWidth(clause) <= SOURCE_DISPLAY_MAX_WIDTH ? 2 : 1;
+    // 数字指代依赖「different from」留在首屏的逐屏校验与补译，不能拆掉它。
+    } else if (!/\d/.test(b.content) && /\bdifferent from the ones$/i.test(a.content) && /^[a-z]+ing\b/i.test(b.content)) cut -= 3;
+    else if (!/\d/.test(b.content) && /\bdifferent from the$/i.test(a.content) && /^ones [a-z]+ing\b/i.test(b.content)) cut -= 2;
+    // 逆序序数必须和 to last 送到同一翻译片段，否则两侧会各翻一次序数。
+    else if (/\bthe (?:second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)$/i.test(a.content) &&
+        /^to last [a-z]+\b/i.test(b.content)) {
+      if (b.tokens.length >= 6 && recutInterpolatedPair(a, b, cut + 3)) return true;
+      cut -= 2;
+    } else if (/\bdo is [a-z]+ (?:up|out|together|down|off|on) (?:the|an?) [a-z]+$/i.test(a.content) &&
+        /^[a-z]+[.!?]?$/i.test(b.content)) cut -= 4;
+    else if (/\b(?:the|an?) [a-z]+$/i.test(a.content) &&
+        /^[a-z]+ (?:quote-unquote|[a-z]+ly) [a-z]+ing\b/i.test(b.content)) cut -= 2;
     else if (a.end - a.start < BRIEF_FRAGMENT_MS && /^[a-z]+ing (?:which|what) [a-z]+ of /i.test(b.content)) cut++;
     else if (/\bhow [a-z]+ (?:the|an?|this|that|our|your) [a-z]+$/i.test(a.content) &&
         /^[a-z]+ (?:needs?|should|must|can|will|could|would|has|have|is|are)\b/i.test(b.content)) {
@@ -4525,7 +4678,7 @@
   function recutInterpolatedPair(a, b, cut) {
     var pair = a.tokens.concat(b.tokens);
     if (cut < 2 || pair.length - cut < 2 || Math.max(cut, pair.length - cut) > SEMANTIC_MAX_TOKENS ||
-        pair.some(function (t) { return t.nativeTiming || !/^(?:[a-z]+(?:['-][a-z]+)*|\d+)[.!?]?$/i.test(t.text); }) ||
+        pair.some(function (t) { return t.nativeTiming || !/^(?:[a-z]+(?:['-][a-z]+)*|\d+(?:[x×]\d+)?)[.!?]?$/i.test(t.text); }) ||
         quantityCuts(pair.map(function (t) { return t.text; })).has(cut) || pressureScreenCuts(pair).size ||
         pair[cut - 1].endMs - a.start < BRIEF_FRAGMENT_MS || b.end - pair[cut].startMs < BRIEF_FRAGMENT_MS) return false;
     var words = (a.content + " " + b.content).split(/\s+/);
@@ -4551,11 +4704,41 @@
     return true;
   }
 
+  // 同一条长源字幕被显示宽度截在冠词之后：在翻译前把并列动作和独立读数分开。
+  // 不跨原始 cue；没有可靠词钟、完整量值或足够阅读时间就沿用原切口。
+  function measuredActionPieces(a, b) {
+    if (!/\band [a-z]+ed (?:at|in|with) (?:an?|the)$/i.test(a.content) ||
+        !/^[a-z]+(?: [a-z]+){1,3} of [+-]?\d/i.test(b.content)) return null;
+    var pair = a.tokens.concat(b.tokens), words = pair.map(function (t) { return t.text; });
+    if (joinRestoredWords(words) !== a.content + " " + b.content || pair.some(function (t, i) {
+      return t.nativeTiming || (i + 1 < pair.length && (t.sourceCueEnd || t.sentenceEnd ||
+        endsWithSentenceFinal(t.text) || t.endMs !== pair[i + 1].startMs));
+    })) return null;
+    var first = a.tokens.length - 4, last = words.indexOf("of", a.tokens.length);
+    if (first < 2 || last < a.tokens.length + 2) return null;
+    var tail = joinRestoredWords(words.slice(last + 1)), values = measuredQuantities(tail);
+    if (values.length !== 1 || values[0].text !== tail ||
+        semanticDisplayWidth(joinRestoredWords(words.slice(first))) <= SOURCE_DISPLAY_MAX_WIDTH) return null;
+    var pieces = [], start = 0;
+    for (var end of [first, last, pair.length]) {
+      var span = pair.slice(start, end), content = joinRestoredWords(words.slice(start, end));
+      var width = semanticDisplayWidth(content), from = span[0].startMs, to = span[span.length - 1].endMs;
+      if (width > SOURCE_DISPLAY_MAX_WIDTH || span.length > SEMANTIC_MAX_TOKENS ||
+          to - from < Math.max(1000, width * 50)) return null;
+      pieces.push(Object.assign({}, start ? b : a, { content: content, tokens: span, start: from, end: to,
+        tokenStart: a.tokenStart + start, tokenEnd: a.tokenStart + end }));
+      start = end;
+    }
+    return pieces;
+  }
+
   // 两个极短的并列项先合为一片；若左片过宽，改在两片内部重选词组切口。
   // 译后才调整会把后屏意思提前。保留外端点、词钟、读数和真实停顿。
   function balanceBriefPieces(pieces, pauseMs) {
     for (var i = 1; i < pieces.length; i++) {
       var a = pieces[i - 1], b = pieces[i], next = pieces[i + 1];
+      var measured = measuredActionPieces(a, b);
+      if (measured) { pieces.splice(i - 1, 2, ...measured); i += 2; continue; }
       if (balanceRange(a, b, next, pauseMs)) continue;
       if (rebalanceNounPhrase(a, b, pauseMs)) {
         if (i > 1 && pieces[i - 2].end - pieces[i - 2].start < BRIEF_FRAGMENT_MS) {
@@ -5246,11 +5429,23 @@
     var count = Number(opts.clipCount);
     if (!Number.isFinite(count) || count <= 0) return { plan: [], reason: "no-clips" };
     if (!Number.isFinite(idx) || idx < 0 || idx >= count) return { plan: [], reason: "idx-out-of-range" };
+    // 只对有真实播放位置、片段边界和历史耗时的播放调度启用时间预算。
+    // 保留当前与下一块；播放越快或模型越慢，越早启动后续请求。
+    var rate = Math.max(1, Number(opts.playbackRate) || 1);
+    var latency = Number(opts.requestLatencyMs) * rate;
     var plan = planPrefetch(idx, count, opts.ahead, {
-      remainMsInCurrent: opts.remainMsInCurrent,
+      remainMsInCurrent: opts.remainMsInCurrent == null ? null : opts.remainMsInCurrent / rate,
       avgClipDurationMs: opts.avgClipDurationMs,
-      requestLatencyMs: opts.requestLatencyMs,
+      requestLatencyMs: latency,
     });
+    if (Number.isFinite(opts.playbackMs) && latency > 0 && latency < opts.avgClipDurationMs &&
+        Array.isArray(opts.clipStartMs) && opts.ahead == null) {
+      // 慢链路仍用完整深度；快链路给远端留至少 35 秒或 2.5 个请求周期。
+      var horizon = opts.playbackMs + Math.max(35000 * rate, 2.5 * latency);
+      plan = plan.filter(function (i) {
+        return i <= idx + 1 || !Number.isFinite(opts.clipStartMs[i]) || opts.clipStartMs[i] <= horizon;
+      });
+    }
 
     // 翻译不得越过语义恢复边界。
     //

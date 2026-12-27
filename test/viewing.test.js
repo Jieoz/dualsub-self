@@ -32,6 +32,25 @@ async function verify() {
   tracks[1].baseUrl += "&pot=sample";tick();
   const next=verifyManifest(); assert.deepEqual(first.files.map(t=>t.code),next.files.map(t=>t.code));
   assert.equal(Core.pickTrack(next.files,"de").languageCode,"de");
+  // Dialogue can start at 120 ms. A ready player must report its own tracks
+  // on play, not wait for the next 1500 ms poll. Ignore unrelated videos.
+  const listeners={}, sent=[], video={tagName:"VIDEO"};
+  let ready=false, ad=false;
+  const root={...player, contains:v=>v===video, classList:{contains:()=>ad}};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../main.js"),"utf8"),{
+    URL, URLSearchParams, location:new URL("https://www.youtube.com/watch?v=clip"),
+    document:{querySelector:()=>ready?root:null},
+    window:{addEventListener(k,fn,capture){if(capture)listeners[k]=fn;},dispatchEvent(e){sent.push(e.detail.content);}},
+    CustomEvent:class {constructor(name,event){this.detail=event.detail;}}, setInterval(fn){tick=fn;}
+  });
+  ready=true;
+  listeners.play?.({target:{tagName:"VIDEO"}});
+  ad=true;listeners.play?.({target:video});ad=false;
+  assert.equal(sent.length,0);
+  listeners.play?.({target:video});
+  assert.equal(sent.length,1,"no tracks before first frame");
+  assert.equal(Core.validateTrackManifest(sent[0],{expectedVideoId:"clip"}).files.length,2);
+  listeners.playing?.({target:video});tick();assert.equal(sent.length,1);
   const calls = [];
   const opts = { apiMode: "codex_responses", apiBaseUrl: base, apiModel: "fixture", systemContent: "translate", userContent: "hello", reasoningEffort: "low", fetchImpl: async (url, init) => {
     calls.push({url,body:JSON.parse(init.body)});
